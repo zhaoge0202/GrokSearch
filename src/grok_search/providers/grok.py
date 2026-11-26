@@ -126,6 +126,10 @@ class GrokSearchProvider(BaseSearchProvider):
         return "Grok"
 
     async def search(self, query: str, platform: str = "", min_results: int = 3, max_results: int = 10, ctx=None) -> List[SearchResult]:
+        """
+        优先走 Responses API + server-side web_search，才能拿到结构化 citation。
+        失败时回退到旧的 Chat Completions 流式路径。
+        """
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -136,7 +140,19 @@ class GrokSearchProvider(BaseSearchProvider):
             platform_prompt = "\n\nYou should search the web for the information you need, and focus on these platform: " + platform + "\n"
 
         time_context = get_local_time_info() + "\n"
+        user_content = time_context + query + platform_prompt
 
+        await log_info(ctx, f"platform_prompt: {query + platform_prompt}", config.debug_enabled)
+
+        # 新链路：/responses + tools=[{type: web_search}]
+        try:
+            content = await self._execute_responses_search(headers, user_content, ctx)
+            if content:
+                return content
+        except Exception as e:
+            await log_info(ctx, f"responses search failed, fallback to chat: {e}", True)
+
+        # 旧链路回退：chat/completions stream
         payload = {
             "model": self.model,
             "messages": [
@@ -144,14 +160,116 @@ class GrokSearchProvider(BaseSearchProvider):
                     "role": "system",
                     "content": search_prompt,
                 },
-                {"role": "user", "content": time_context + query + platform_prompt},
+                {"role": "user", "content": user_content},
             ],
             "stream": True,
         }
-
-        await log_info(ctx, f"platform_prompt: { query + platform_prompt}", config.debug_enabled)
-
         return await self._execute_stream_with_retry(headers, payload, ctx)
+
+    async def _execute_responses_search(self, headers: dict, user_content: str, ctx=None) -> str:
+        """调用 /responses，启用 web_search，并拼出可被 split_answer_and_sources 识别的 Sources 段。"""
+        payload = {
+            "model": self.model,
+            "input": [
+                {"role": "system", "content": search_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "tools": [{"type": "web_search"}],
+            "stream": False,
+        }
+
+        timeout = httpx.Timeout(connect=6.0, read=180.0, write=10.0, pool=None)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            async for attempt in AsyncRetrying(
+                stop=stop_after_attempt(config.retry_max_attempts + 1),
+                wait=_WaitWithRetryAfter(config.retry_multiplier, config.retry_max_wait),
+                retry=retry_if_exception(_is_retryable_exception),
+                reraise=True,
+            ):
+                with attempt:
+                    response = await client.post(
+                        f"{self.api_url.rstrip('/')}/responses",
+                        headers=headers,
+                        json=payload,
+                    )
+                    response.raise_for_status()
+                    data = response.json()
+                    return self._parse_responses_payload(data, ctx)
+
+    def _parse_responses_payload(self, data: dict, ctx=None) -> str:
+        """从 Responses 输出提取 answer 文本 + citation/search sources。"""
+        output = data.get("output") or []
+        answer_parts: list[str] = []
+        sources: list[dict] = []
+        seen_urls: set[str] = set()
+
+        def _add_source(url: str, title: str = "") -> None:
+            if not url or not isinstance(url, str):
+                return
+            url = url.strip()
+            if not url.startswith("http") or url in seen_urls:
+                return
+            seen_urls.add(url)
+            item = {"url": url}
+            if title:
+                item["title"] = str(title).strip()
+            sources.append(item)
+
+        for item in output:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+
+            # server-side web_search_call：action.sources / open_page
+            if item_type == "web_search_call":
+                action = item.get("action") or {}
+                if isinstance(action, dict):
+                    for src in action.get("sources") or []:
+                        if isinstance(src, dict):
+                            _add_source(src.get("url") or src.get("link") or "", src.get("title") or "")
+                        elif isinstance(src, str):
+                            _add_source(src)
+                    if action.get("type") == "open_page":
+                        _add_source(action.get("url") or "", action.get("title") or "")
+
+            # 最终 message + url_citation annotations
+            if item_type == "message":
+                for content in item.get("content") or []:
+                    if not isinstance(content, dict):
+                        continue
+                    text = content.get("text")
+                    if isinstance(text, str) and text.strip():
+                        answer_parts.append(text.strip())
+                    for ann in content.get("annotations") or []:
+                        if not isinstance(ann, dict):
+                            continue
+                        if ann.get("type") in ("url_citation", "citation", "url"):
+                            _add_source(ann.get("url") or ann.get("href") or "", ann.get("title") or "")
+
+        answer = "\n\n".join(answer_parts).strip()
+        if not answer:
+            # 兼容少数网关把文本放在 output_text
+            alt = data.get("output_text")
+            if isinstance(alt, str):
+                answer = alt.strip()
+
+        if sources:
+            lines = ["## Sources"]
+            for src in sources:
+                url = src["url"]
+                title = (src.get("title") or "").strip()
+                # 标题为空/等于 URL 时用裸 URL，避免 [https://x](https://x)
+                # 被下游 bare-URL 正则二次扫描成脏串。
+                if title and title != url and not title.startswith(("http://", "https://")):
+                    lines.append(f"- [{title}]({url})")
+                else:
+                    lines.append(f"- {url}")
+            if answer:
+                answer = answer.rstrip() + "\n\n" + "\n".join(lines)
+            else:
+                answer = "\n".join(lines)
+
+        return answer
 
     async def fetch(self, url: str, ctx=None) -> str:
         headers = {

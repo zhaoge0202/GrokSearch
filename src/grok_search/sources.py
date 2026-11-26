@@ -316,19 +316,26 @@ def _normalize_sources(data: Any) -> list[dict]:
 def _extract_sources_from_text(text: str) -> list[dict]:
     sources: list[dict] = []
     seen: set[str] = set()
+    raw = text or ""
 
-    for title, url in _MD_LINK_PATTERN.findall(text or ""):
+    # 先抽 markdown 链接；并把链接区间抹掉，避免 bare-URL 再扫到
+    # [https://a.com](https://a.com) 时产生脏 URL。
+    def _mask_md_links(s: str) -> str:
+        return _MD_LINK_PATTERN.sub(lambda m: " " * len(m.group(0)), s)
+
+    for title, url in _MD_LINK_PATTERN.findall(raw):
         url = (url or "").strip()
         if not url or url in seen:
             continue
         seen.add(url)
         title = (title or "").strip()
-        if title:
+        # title 本身就是 URL 时只保留 url 字段，避免下游重复展示脏串
+        if title and title != url and not title.startswith(("http://", "https://")):
             sources.append({"title": title, "url": url})
         else:
             sources.append({"url": url})
 
-    for url in extract_unique_urls(text or ""):
+    for url in extract_unique_urls(_mask_md_links(raw)):
         if url in seen:
             continue
         seen.add(url)

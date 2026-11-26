@@ -2,7 +2,9 @@ from typing import List
 import re
 from .providers.base import SearchResult
 
-_URL_PATTERN = re.compile(r'https?://[^\s<>"\'`，。、；：！？》）】\)]+')
+# 排除 markdown 链接语法字符 ] ( 以及常见尾随标点，避免把
+# [https://a.com](https://a.com) 扫成 https://a.com](https://a.com
+_URL_PATTERN = re.compile(r'https?://[^\s<>"\'`，。、；：！？》）】\)\]\(]+')
 
 
 def extract_unique_urls(text: str) -> list[str]:
@@ -10,7 +12,7 @@ def extract_unique_urls(text: str) -> list[str]:
     seen: set[str] = set()
     urls: list[str] = []
     for m in _URL_PATTERN.finditer(text):
-        url = m.group().rstrip('.,;:!?')
+        url = m.group().rstrip('.,;:!?)]>')
         if url not in seen:
             seen.add(url)
             urls.append(url)
