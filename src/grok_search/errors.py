@@ -40,7 +40,8 @@ CATEGORIES = {
 RETRYABLE_CATEGORIES = frozenset({"rate_limit", "timeout", "upstream_error", "network"})
 SKIP_CATEGORIES = frozenset({"disabled", "not_configured"})
 
-_SECRET_ENV = ("GROK_API_KEY", "TAVILY_API_KEY", "FIRECRAWL_API_KEY")
+_SECRET_ENV = ("GROK_API_KEY", "TAVILY_API_KEY", "TAVILY_API_KEYS", "FIRECRAWL_API_KEY", "GITHUB_TOKEN", "HF_TOKEN")
+_MULTI_SECRET_ENV = frozenset({"TAVILY_API_KEY", "TAVILY_API_KEYS"})
 _SECRET_PATTERNS = (
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{6,}"), r"\1***"),
     # Authorization values without "Bearer" (Basic credentials, bare keys in echoed JSON headers).
@@ -60,9 +61,14 @@ def redact(text, limit: int = 300) -> str:
     """
     out = str(text or "")
     for name in _SECRET_ENV:
-        value = (os.getenv(name) or "").strip()
-        if len(value) >= 6:
-            out = out.replace(value, "***")
+        raw = (os.getenv(name) or "").strip()
+        if not raw:
+            continue
+        candidates = re.split(r"[,;\r\n]+", raw) if name in _MULTI_SECRET_ENV else [raw]
+        for candidate in candidates:
+            value = candidate.strip()
+            if len(value) >= 6:
+                out = out.replace(value, "***")
     for pattern, replacement in _SECRET_PATTERNS:
         out = pattern.sub(replacement, out)
     out = " ".join(out.split())
@@ -282,6 +288,19 @@ def classify_exception(provider: str, exc: BaseException) -> ProviderError:
     if isinstance(exc, json.JSONDecodeError):
         return ProviderError(provider, "parse_error", f"invalid JSON: {exc}")
     return ProviderError(provider, "unknown", f"{type(exc).__name__}: {exc}")
+
+
+async def retry_tavily_keys(keys: list[str], next_key_fn, request_fn):
+    """Run a Tavily async request across configured keys, failing over on auth/quota/rate_limit."""
+    for attempt in range(len(keys)):
+        api_key = next_key_fn()
+        try:
+            return await request_fn(api_key)
+        except Exception as exc:
+            err = classify_exception("tavily", exc)
+            if attempt + 1 < len(keys) and err.category in ("auth", "quota", "rate_limit"):
+                continue
+            raise
 
 
 _BRACKETED_V6 = re.compile(r"^\[([0-9A-Fa-f:.]+(?:%[\w.-]+)?)\](?::\d+)?$")

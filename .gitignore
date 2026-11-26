@@ -1,5 +1,5 @@
 __pycache__/
-*.pyc
+*.py[cod]
 build/
 dist/
 *.egg-info/
@@ -7,3 +7,13 @@ dist/
 .venv/
 .uv/
 uv.lock
+
+# 环境与配置（含敏感信息，切勿提交）
+.env
+.env.*
+config.json
+*.local
+
+# 日志
+logs/
+*.log

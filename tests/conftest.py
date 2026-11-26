@@ -11,11 +11,14 @@ os.environ["GROK_VERIFY_IDS"] = "false"
 os.environ["GROK_VERIFY_URLS"] = "false"
 os.environ["GROK_PLANNING_TOOLS"] = "false"
 
+from grok_search.providers.grok import _UNSUPPORTED_RESPONSES_URLS  # noqa: E402
 from grok_search.throttle import breaker  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
 def _reset_breaker():
     breaker.reset()
+    _UNSUPPORTED_RESPONSES_URLS.clear()
     yield
     breaker.reset()
+    _UNSUPPORTED_RESPONSES_URLS.clear()

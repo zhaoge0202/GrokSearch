@@ -156,6 +156,18 @@ _MIN_ATTEMPT_WINDOW_S = 5.0
 
 # GROK_API_MODE -> endpoint under GROK_API_URL.
 _API_PATHS = {"chat": "/chat/completions", "responses": "/responses"}
+_API_MODES = ("chat", "responses", "auto")
+# Gateways that rejected /responses with an endpoint-unsupported error under GROK_API_MODE=auto.
+_UNSUPPORTED_RESPONSES_URLS: set[str] = set()
+_UNSUPPORTED_ENDPOINT_MARKERS = (
+    "unknown path",
+    "not found",
+    "not implemented",
+    "unsupported",
+    "no route",
+    "cannot post",
+    "/responses",
+)
 # Responses API incomplete_details.reason -> the chat finish_reason it corresponds to.
 _RESPONSES_FINISH = {"max_output_tokens": "length", "content_filter": "content_filter"}
 _USD_TICKS = 10_000_000_000
@@ -648,12 +660,23 @@ class _SSELineSplitter:
         return lines
 
 
+def _is_responses_endpoint_unsupported(exc: GrokUpstreamError) -> bool:
+    """True when /responses failed because the gateway does not serve that endpoint."""
+    if exc.status in (404, 405, 501) or exc.error_type in ("http_404", "http_405", "http_501"):
+        return True
+    if exc.status in (400, 422):
+        lowered = str(exc).lower()
+        if any(m in lowered for m in _UNSUPPORTED_ENDPOINT_MARKERS):
+            return True
+    return False
+
+
 class GrokSearchProvider(BaseSearchProvider):
     def __init__(self, api_url: str, api_key: str, model: str = DEFAULT_MODEL, api_mode: Optional[str] = None):
         # "https://host/v1/" must not become "https://host/v1//chat/completions" (404 on CPA).
         super().__init__((api_url or "").strip().rstrip("/"), (api_key or "").strip())
         self.model = model
-        self.api_mode = api_mode if api_mode in _API_PATHS else config.api_mode
+        self.api_mode = api_mode if api_mode in _API_MODES else config.api_mode
 
     def get_provider_name(self) -> str:
         return "Grok"
@@ -663,6 +686,16 @@ class GrokSearchProvider(BaseSearchProvider):
         # Keyed by the routed base model: thinking levels of one model share its account pool,
         # so "grok-4(high)" and "grok-4(low)" must not have separate breaker states.
         return (self.api_url, routing_base(self.model))
+
+    def _build_search_payload(self, api_mode: str, messages: list[dict], tools: list[dict]) -> dict:
+        if api_mode == "responses":
+            # The same conversation as Responses API input; store=False keeps it off the upstream's storage.
+            payload = {"model": self.model, "input": messages, "stream": True, "tools": tools, "store": False}
+            effort = config.reasoning_effort
+            if effort:
+                payload["reasoning"] = {"effort": effort}
+            return payload
+        return {"model": self.model, "messages": messages, "stream": True, "tools": tools}
 
     async def search(self, query: str, platform: str = "", min_results: int = 3, max_results: int = 10, ctx=None, instructions: str = "") -> str:
         """Keep the text-only provider API for existing callers."""
@@ -701,21 +734,33 @@ class GrokSearchProvider(BaseSearchProvider):
             {"role": "user", "content": user_content},
         ]
         tools = [{"type": "web_search"}, {"type": "x_search"}]
-        if self.api_mode == "responses":
-            # The same conversation as Responses API input; store=False keeps it off the upstream's storage.
-            payload = {"model": self.model, "input": messages, "stream": True, "tools": tools, "store": False}
-        else:
-            payload = {"model": self.model, "messages": messages, "stream": True, "tools": tools}
 
         await log_info(ctx, f"platform_prompt: { query + platform_prompt}", config.debug_enabled)
 
-        return await self._execute_stream_result_with_retry(headers, payload, ctx)
+        if self.api_mode == "auto":
+            if self.api_url in _UNSUPPORTED_RESPONSES_URLS:
+                payload = self._build_search_payload("chat", messages, tools)
+                return await self._execute_stream_result_with_retry(headers, payload, ctx, api_mode="chat")
+            payload = self._build_search_payload("responses", messages, tools)
+            try:
+                return await self._execute_stream_result_with_retry(headers, payload, ctx, api_mode="responses")
+            except GrokUpstreamError as exc:
+                if not _is_responses_endpoint_unsupported(exc):
+                    raise
+                _UNSUPPORTED_RESPONSES_URLS.add(self.api_url)
+                await log_info(ctx, f"Grok /responses unsupported ({exc}); falling back to /chat/completions", config.debug_enabled)
+                chat_payload = self._build_search_payload("chat", messages, tools)
+                return await self._execute_stream_result_with_retry(headers, chat_payload, ctx, api_mode="chat")
 
-    async def _parse_streaming_response(self, response, ctx=None) -> str:
-        result = await self._parse_streaming_result(response, ctx)
+        payload = self._build_search_payload(self.api_mode, messages, tools)
+        return await self._execute_stream_result_with_retry(headers, payload, ctx, api_mode=self.api_mode)
+
+    async def _parse_streaming_response(self, response, ctx=None, api_mode: Optional[str] = None) -> str:
+        result = await self._parse_streaming_result(response, ctx, api_mode=api_mode)
         return result.content
 
-    async def _parse_streaming_result(self, response, ctx=None) -> GrokResponse:
+    async def _parse_streaming_result(self, response, ctx=None, api_mode: Optional[str] = None) -> GrokResponse:
+        mode = api_mode if api_mode in _API_PATHS else self.api_mode
         result = GrokResponse()
         full_body_buffer = []
         saw_sse = False
@@ -864,7 +909,7 @@ class GrokSearchProvider(BaseSearchProvider):
                 offset += len(text)
             result.content = "\n\n".join(texts)
 
-        collect_event = collect_responses if self.api_mode == "responses" else collect
+        collect_event = collect_responses if mode == "responses" else collect
 
         def handle(payload: str, event: str) -> bool:
             """Process one event payload; False when it is not JSON."""
@@ -935,22 +980,23 @@ class GrokSearchProvider(BaseSearchProvider):
                 result.done_seen = True  # a complete JSON document cannot be cut off
             except json.JSONDecodeError:
                 pass
-        if self.api_mode == "responses":
+        if mode == "responses":
             assemble_responses()
 
         await log_info(ctx, f"content: {result.content}", config.debug_enabled)
 
         return result
 
-    async def _execute_stream_with_retry(self, headers: dict, payload: dict, ctx=None) -> str:
-        result = await self._execute_stream_result_with_retry(headers, payload, ctx)
+    async def _execute_stream_with_retry(self, headers: dict, payload: dict, ctx=None, api_mode: Optional[str] = None) -> str:
+        result = await self._execute_stream_result_with_retry(headers, payload, ctx, api_mode=api_mode)
         return result.content
 
-    async def _request_once(self, client, headers: dict, payload: dict, ctx, key) -> GrokResponse:
+    async def _request_once(self, client, headers: dict, payload: dict, ctx, key, api_mode: Optional[str] = None) -> GrokResponse:
+        mode = api_mode if api_mode in _API_PATHS else self.api_mode
         try:
             async with client.stream(
                 "POST",
-                f"{self.api_url}{_API_PATHS[self.api_mode]}",
+                f"{self.api_url}{_API_PATHS[mode]}",
                 headers=headers,
                 json=payload,
             ) as response:
@@ -958,7 +1004,7 @@ class GrokSearchProvider(BaseSearchProvider):
                 if status >= 400:
                     body = (await response.aread()).decode("utf-8", "replace")
                     raise _http_error(status, body, response.headers)
-                result = await self._parse_streaming_result(response, ctx)
+                result = await self._parse_streaming_result(response, ctx, api_mode=mode)
         except GrokUpstreamError as e:
             if e.is_rate_limit:
                 breaker.record_failure(key, retry_after=e.retry_after, exhausted=e.exhausted, reason=redact(str(e), 120))
@@ -994,8 +1040,9 @@ class GrokSearchProvider(BaseSearchProvider):
             )
         return result
 
-    async def _execute_stream_result_with_retry(self, headers: dict, payload: dict, ctx=None) -> GrokResponse:
+    async def _execute_stream_result_with_retry(self, headers: dict, payload: dict, ctx=None, api_mode: Optional[str] = None) -> GrokResponse:
         """执行带重试、并发上限、熔断保护与总时限（GROK_SEARCH_TIMEOUT_S）的流式 HTTP 请求"""
+        mode = api_mode if api_mode in _API_PATHS else self.api_mode
         key = self._breaker_key
         call = _CallState(config.search_timeout_s, config.read_timeout_s)
         call.probe = breaker.check(key)
@@ -1026,7 +1073,7 @@ class GrokSearchProvider(BaseSearchProvider):
                 if call.probe is None:
                     # Queued calls check again: the breaker may have opened while they waited for a slot.
                     call.probe = breaker.check(key)
-                async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+                async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, verify=config.ssl_verify_enabled) as client:
                     async for attempt in AsyncRetrying(
                         stop=stop,
                         wait=_WaitWithRetryAfter(config.retry_multiplier, config.retry_max_wait),
@@ -1037,7 +1084,7 @@ class GrokSearchProvider(BaseSearchProvider):
                         with attempt:
                             call.attempts += 1
                             try:
-                                result = await self._request_once(client, headers, payload, ctx, key)
+                                result = await self._request_once(client, headers, payload, ctx, key, api_mode=mode)
                             except Exception as e:
                                 call.note_failure(e)
                                 raise

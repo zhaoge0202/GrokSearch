@@ -33,6 +33,7 @@ _SOURCES_HEADING_PATTERN = re.compile(
 _SOURCES_FUNCTION_PATTERN = re.compile(
     r"(?im)^[ \t]*(sources|source|citations|citation|references|reference|citation_card|source_cards|source_card)[ \t]*\("
 )
+_THINK_TAG_PATTERN = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
 # A line that is nothing but a link: a bare URL, "[title](url)" or a "[[n]](url)" marker, optionally
 # bulleted or numbered (trailing punctuation is stripped before matching).
 _PURE_LINK_LINE = re.compile(
@@ -235,6 +236,15 @@ def consulted_identities(annotations: list[dict]) -> set[str]:
     return {key for key, consulted in empty_only.items() if consulted}
 
 
+def sanitize_answer_text(text: str) -> str:
+    """Remove <think>...</think> reasoning blocks while collapsing extra blank lines."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    cleaned = _THINK_TAG_PATTERN.sub("", raw)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
 def split_answer_and_sources(text: str) -> tuple[str, list[dict]]:
     """Return (answer, sources) for a model-written source list at the end of the answer.
 
@@ -289,7 +299,7 @@ def sources_from_text(text: str) -> list[dict]:
             source.setdefault("citations", []).append({"label": extra, "start_index": start, "end_index": -neg_end})
         elif kind == "link":
             title = extra.strip()
-            if title and not title.isdecimal() and title != url:
+            if title and not title.isdecimal() and title != url and not title.lower().startswith(("http://", "https://")):
                 source.setdefault("title", title)
     return out
 
@@ -548,10 +558,13 @@ def _normalize_sources(data: Any) -> list[dict]:
 
 def _extract_sources_from_text(text: str) -> list[dict]:
     """Markdown links (with their title) and bare URLs, in reading order, each URL once."""
+    raw = text or ""
     hits: list[tuple[int, str, str]] = []
-    for m in _MD_LINK_PATTERN.finditer(text or ""):
+    for m in _MD_LINK_PATTERN.finditer(raw):
         hits.append((m.start(), m.group(2), m.group(1)))
-    for m in _BARE_URL_PATTERN.finditer(text or ""):
+    # Mask out markdown links before scanning bare URLs so [https://a](https://a) isn't matched twice.
+    masked = _MD_LINK_PATTERN.sub(lambda m: " " * len(m.group(0)), raw)
+    for m in _BARE_URL_PATTERN.finditer(masked):
         hits.append((m.start(), m.group(), ""))
     hits.sort(key=lambda hit: hit[0])
 
@@ -566,6 +579,6 @@ def _extract_sources_from_text(text: str) -> list[dict]:
             source = by_url[url] = {"url": url}
             sources.append(source)
         title = (title or "").strip()
-        if title and "title" not in source:
+        if title and title != url and not title.lower().startswith(("http://", "https://")) and "title" not in source:
             source["title"] = title
     return sources

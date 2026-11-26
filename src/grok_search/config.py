@@ -4,6 +4,7 @@ import logging
 import re
 import tempfile
 from pathlib import Path
+from threading import Lock
 from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
 
@@ -112,7 +113,7 @@ class Config:
     _SETUP_COMMAND = (
         'claude mcp add-json grok-search --scope user '
         '\'{"type":"stdio","command":"uvx","args":["--from",'
-        '"git+https://github.com/Cody-Xue/GrokSearch@main","grok-search"],'
+        '"git+https://github.com/zhaoge0202/GrokSearch@main","grok-search"],'
         '"env":{"GROK_API_URL":"your-api-url","GROK_API_KEY":"your-api-key"}}\''
     )
     _DEFAULT_MODEL = DEFAULT_MODEL
@@ -127,6 +128,8 @@ class Config:
             cls._instance._private_dir = None
             cls._instance._log_dir = None  # (GROK_LOG_DIR value, resolved directory or None)
             cls._instance._notes = {}  # topic -> problem with the config file or log directory
+            cls._instance._tavily_key_index = 0
+            cls._instance._tavily_key_lock = Lock()
         return cls._instance
 
     # ------------------------------------------------------------ local files
@@ -274,14 +277,26 @@ class Config:
     @property
     def api_mode(self) -> str:
         """chat (default): POST /chat/completions; responses: POST /responses (the Responses API, which
-        xAI and CLIProxyAPI stream event by event instead of sending the answer only when it is complete)."""
+        xAI and CLIProxyAPI stream event by event instead of sending the answer only when it is complete);
+        auto: try /responses first and fall back to /chat/completions when the endpoint is unsupported."""
         value = _env_value("GROK_API_MODE")
         if value is None:
             return "chat"
-        if value.lower() in ("chat", "responses"):
+        if value.lower() in ("chat", "responses", "auto"):
             _ENV_WARNINGS.pop("GROK_API_MODE", None)
             return value.lower()
         return _env_fallback("GROK_API_MODE", value, "chat")
+
+    @property
+    def reasoning_effort(self) -> Optional[str]:
+        """Optional reasoning.effort (e.g. 'low', 'medium', 'high') sent in Responses API search payloads."""
+        value = _env_value("GROK_REASONING_EFFORT")
+        return value.lower() if value else None
+
+    @property
+    def ssl_verify_enabled(self) -> bool:
+        """Verify TLS certificates for outbound HTTP requests (GROK_SSL_VERIFY, default true)."""
+        return _env_bool("GROK_SSL_VERIFY", True)
 
     # -------------------------------------------------------- throttling / breaker
     @property
@@ -434,6 +449,41 @@ class Config:
         return _env_bool("GROK_FETCH_DIRECT", True)
 
     @property
+    def fetch_specialists_mode(self) -> str:
+        """Domain specialists in web_fetch:
+        - auto (default; also true/1/yes/on): API-superior targets (GitHub issues/PRs/gists/releases/repos,
+          HuggingFace, Hacker News, Stack Overflow) before extractors; wiki/package extractors as fallback.
+        - all: try every specialist (including PyPI/npm/Crates/NuGet/Wikipedia/MediaWiki) before extractors.
+        - fallback: try specialists only after extractors fail or when no extractor is configured.
+        - off (also false/0/no): disable domain specialists."""
+        value = _env_value("GROK_FETCH_SPECIALISTS")
+        if value is None:
+            return "auto"
+        lowered = value.lower()
+        if lowered in _TRUE_VALUES or lowered == "auto":
+            _ENV_WARNINGS.pop("GROK_FETCH_SPECIALISTS", None)
+            return "auto"
+        if lowered in _FALSE_VALUES or lowered == "off":
+            _ENV_WARNINGS.pop("GROK_FETCH_SPECIALISTS", None)
+            return "off"
+        if lowered in ("all", "fallback"):
+            _ENV_WARNINGS.pop("GROK_FETCH_SPECIALISTS", None)
+            return lowered
+        return _env_fallback("GROK_FETCH_SPECIALISTS", value, "auto")
+
+    @property
+    def fetch_specialist_timeout_s(self) -> float:
+        return max(3.0, _env_float("GROK_FETCH_SPECIALIST_TIMEOUT_S", 15.0))
+
+    @property
+    def github_token(self) -> str | None:
+        return _env_value("GITHUB_TOKEN")
+
+    @property
+    def hf_token(self) -> str | None:
+        return _env_value("HF_TOKEN")
+
+    @property
     def tavily_extract_timeout_s(self) -> float:
         return max(5.0, _env_float("TAVILY_EXTRACT_TIMEOUT_S", 30.0))
 
@@ -480,14 +530,39 @@ class Config:
     def tavily_api_url(self) -> str:
         return os.getenv("TAVILY_API_URL", "https://api.tavily.com")
 
+    @staticmethod
+    def _split_api_keys(value: str | None) -> list[str]:
+        if not value:
+            return []
+        return [key.strip() for key in re.split(r"[,;\r\n]+", value) if key.strip()]
+
+    @property
+    def tavily_api_keys(self) -> list[str]:
+        """Configured Tavily API keys from TAVILY_API_KEYS (or fallback TAVILY_API_KEY), preserving order."""
+        keys = self._split_api_keys(os.getenv("TAVILY_API_KEYS"))
+        if keys:
+            return keys
+        return self._split_api_keys(os.getenv("TAVILY_API_KEY"))
+
     @property
     def tavily_api_key(self) -> str | None:
-        return os.getenv("TAVILY_API_KEY")
+        keys = self.tavily_api_keys
+        return keys[0] if keys else None
+
+    def next_tavily_api_key(self) -> str | None:
+        """Thread-safe round-robin selection across configured Tavily API keys."""
+        keys = self.tavily_api_keys
+        if not keys:
+            return None
+        with self._tavily_key_lock:
+            key = keys[self._tavily_key_index % len(keys)]
+            self._tavily_key_index = (self._tavily_key_index + 1) % len(keys)
+            return key
 
     @property
     def tavily_active(self) -> bool:
         """Tavily is used only when it is enabled *and* has a key."""
-        return self.tavily_enabled and bool(self.tavily_api_key)
+        return self.tavily_enabled and bool(self.tavily_api_keys)
 
     @property
     def firecrawl_api_url(self) -> str:
@@ -505,7 +580,7 @@ class Config:
         """Effective state of the optional engines, as used by web_fetch, web_map and extra_sources."""
         if not self.tavily_enabled:
             tavily = "disabled (TAVILY_ENABLED=false)"
-        elif not self.tavily_api_key:
+        elif not self.tavily_api_keys:
             tavily = "not configured (TAVILY_API_KEY)"
         else:
             tavily = "active"
@@ -656,6 +731,14 @@ class Config:
         tail = visible - head
         return f"{key[:head]}***{key[-tail:]}"
 
+    def _mask_api_keys(self, keys: list[str]) -> str:
+        if not keys:
+            return "未配置"
+        masked = ", ".join(self._mask_api_key(key) for key in keys)
+        if len(keys) == 1:
+            return masked
+        return f"{masked}（共 {len(keys)} 个）"
+
     def config_warnings(self) -> list[str]:
         """Unparseable environment values and config-file / log-directory problems seen so far."""
         return list(_ENV_WARNINGS.values()) + list(self._notes.values())
@@ -696,6 +779,8 @@ class Config:
             "GROK_RETRY_MAX_WAIT": self.retry_max_wait,
             "GROK_RETRY_BUDGET_S": self.retry_budget_s,
             "GROK_API_MODE": self.api_mode,
+            "GROK_REASONING_EFFORT": self.reasoning_effort or "未设置（上游默认）",
+            "GROK_SSL_VERIFY": self.ssl_verify_enabled,
             "GROK_READ_TIMEOUT_S": self.read_timeout_s,
             "GROK_SEARCH_TIMEOUT_S": self.search_timeout_s,
             "GROK_BREAKER": {
@@ -722,11 +807,12 @@ class Config:
             "GROK_FETCH_PAGE_FIRST": self.fetch_page_first,
             "GROK_FETCH_STRIP_IMAGES": self.fetch_strip_images,
             "GROK_FETCH_DIRECT": self.fetch_direct_enabled,
+            "GROK_FETCH_SPECIALISTS": self.fetch_specialists_mode,
             "GROK_MAP_REGEX_TIMEOUT_S": self.map_regex_timeout_s,
             "TAVILY_API_URL": mask_url(self.tavily_api_url),
             "TAVILY_ENABLED": self.tavily_enabled,
             "TAVILY_EXTRACT_TIMEOUT_S": self.tavily_extract_timeout_s,
-            "TAVILY_API_KEY": self._mask_api_key(self.tavily_api_key) if self.tavily_api_key else "未配置",
+            "TAVILY_API_KEY": self._mask_api_keys(self.tavily_api_keys),
             "FIRECRAWL_API_URL": mask_url(self.firecrawl_api_url),
             "FIRECRAWL_API_KEY": self._mask_api_key(self.firecrawl_api_key) if self.firecrawl_api_key else "未配置",
             "providers": self.provider_status(),

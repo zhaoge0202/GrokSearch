@@ -93,7 +93,7 @@ claude mcp add-json grok-search --scope user '{
   "command": "uvx",
   "args": [
     "--from",
-    "git+https://github.com/Cody-Xue/GrokSearch@main",
+    "git+https://github.com/zhaoge0202/GrokSearch@main",
     "grok-search"
   ],
   "env": {
@@ -123,7 +123,7 @@ claude mcp add-json grok-search --scope user '{
   "args": [
     "--native-tls",
     "--from",
-    "git+https://github.com/Cody-Xue/GrokSearch@main",
+    "git+https://github.com/zhaoge0202/GrokSearch@main",
     "grok-search"
   ],
   "env": {
@@ -144,11 +144,14 @@ You can also configure additional environment variables in the `env` field:
 | `GROK_API_URL` | Yes | - | Grok API endpoint (OpenAI-compatible). Surrounding whitespace and a trailing `/` are ignored (`https://host/v1/` works) |
 | `GROK_API_KEY` | Yes | - | Grok API key; surrounding whitespace is ignored |
 | `GROK_MODEL` | No | `grok-4.20-multi-agent-0309(high)` | Default model (takes precedence over `~/.config/grok-search/config.json` and `switch_model` when set; a blank value counts as unset). The built-in default is the multi-agent model at reasoning effort high: `(high)` is a CLIProxyAPI-style thinking suffix, so set `GROK_MODEL` on a gateway that does not take such suffixes; when the model in use is not on the gateway's `/models` list, `get_config_info` warns in `config_warnings` and names close models. Cost note: multi-agent / high-reasoning tiers (this default included) were observed to use 0.5-1.6M prompt tokens per search (about $0.5-0.9); for routine lookups use a lighter model such as `grok-4.7` (about 19k-133k per search in this release's live tests), set here or per call with `web_search(model=...)` |
-| `TAVILY_API_KEY` | No | - | Tavily API key (for web_fetch / web_map / extra_sources) |
+| `TAVILY_API_KEY` | No | - | Tavily API key (for web_fetch / web_map / extra_sources; comma-separated keys also supported) |
+| `TAVILY_API_KEYS` | No | - | Tavily key pool (comma/semicolon/newline-separated, takes precedence over `TAVILY_API_KEY`); round-robin with failover on 401/429/432 |
 | `TAVILY_API_URL` | No | `https://api.tavily.com` | Tavily API endpoint |
 | `TAVILY_ENABLED` | No | `true` | Enable Tavily; with `false` neither `web_fetch`, `web_map` nor `extra_sources` calls Tavily, even when a key is set |
 | `FIRECRAWL_API_KEY` | No | - | Firecrawl API key (`web_fetch` scrapes ordinary pages with it first and reads code files with it; the second `extra_sources` engine) |
 | `FIRECRAWL_API_URL` | No | `https://api.firecrawl.dev/v2` | Firecrawl API endpoint |
+| `GITHUB_TOKEN` | No | - | Optional GitHub PAT for higher rate limits and private repos in `web_fetch` GitHub specialists |
+| `HF_TOKEN` | No | - | Optional Hugging Face token for gated models/datasets/spaces in `web_fetch` |
 | `GROK_DEBUG` | No | `false` | Debug mode (logs full prompts and answers). Progress messages (e.g. `Begin Fetch`, `Fetch Finished`) are written to the log and sent to the client only when it is on; warnings and errors are always written and sent; a failing client notification (e.g. a closed connection) never breaks a tool |
 | `GROK_LOG_LEVEL` | No | `INFO` | Log level |
 | `GROK_LOG_DIR` | No | `logs` | Log directory; a relative path is under `~/.config/grok-search`. If it is unusable, logs go to a private temp directory, never the working directory. One file per day (`grok_search_YYYYMMDD.log`); a running server switches files after midnight |
@@ -157,7 +160,9 @@ You can also configure additional environment variables in the `env` field:
 | `GROK_RETRY_MULTIPLIER` | No | `1` | Retry backoff multiplier |
 | `GROK_RETRY_MAX_WAIT` | No | `10` | Max retry wait in seconds |
 | `GROK_RETRY_BUDGET_S` | No | `45` | Total retry-wait budget per call (seconds); a Retry-After beyond the budget fails fast. `0` disables. Counts only the waits between retries; the whole call is bounded by `GROK_SEARCH_TIMEOUT_S` |
-| `GROK_API_MODE` | No | `chat` | Upstream API: `chat` calls `/chat/completions`; `responses` calls `/responses` (the Responses API: streamed events, `store: false`; supported by xAI and CLIProxyAPI, not necessarily by other gateways). Thinking suffixes such as `(high)` become the reasoning effort on both APIs (the gateway converts them). An unknown value falls back to `chat` and is listed in `config_warnings` |
+| `GROK_API_MODE` | No | `chat` | Upstream API: `chat` calls `/chat/completions`; `responses` calls `/responses` (streamed events, `store: false`); `auto` tries `/responses` first and falls back (and caches) to `/chat/completions` when the endpoint is unsupported (404/405/501). Unrecognised values fall back to `chat` and warn in `config_warnings` |
+| `GROK_REASONING_EFFORT` | No | unset | Optional `reasoning.effort` (e.g. `low`, `medium`, `high`) sent in Responses API search payloads; omitted when unset |
+| `GROK_SSL_VERIFY` | No | `true` | Verify outbound TLS certificates (`false` skips verification for self-signed proxies) |
 | `GROK_READ_TIMEOUT_S` | No | `180` | Longest silence (per read, seconds, minimum 5) while waiting for Grok. Buffering gateways such as CLIProxyAPI send nothing until the answer is complete, so this also caps one attempt. A read timeout is retried at most once, and only if another full wait fits `GROK_SEARCH_TIMEOUT_S` |
 | `GROK_SEARCH_TIMEOUT_S` | No | `300` | Wall-clock limit (seconds) for one `web_search` Grok call: waiting for a concurrency slot, every attempt and every retry wait. `0` disables it. When exceeded, `error_type` is `timeout` |
 | `GROK_MAX_CONCURRENCY` | No | `16` | Maximum in-flight Grok requests |
@@ -184,6 +189,8 @@ You can also configure additional environment variables in the `env` field:
 | `GROK_FETCH_ARXIV_BUDGET_S` | No | `8` | Overall time limit (seconds) for `web_fetch`'s arXiv API path, covering the 3 s gate and one retry. After a rate-limit, timeout, network or 5xx failure the arXiv API is skipped for 2 minutes (`attempts=arxiv-api:cooldown`). When the arXiv API fails, the abstract page is built from DataCite's record first (free), then Firecrawl and Tavily are tried |
 | `GROK_FETCH_SNAPSHOT_TTL_S` | No | `900` | Idle lifetime (seconds) of a `web_fetch` paging snapshot; afterwards paging restarts at `offset=0` |
 | `GROK_FETCH_DIRECT` | No | `true` | Download text/code files (raw, gist, file pages, code/config/text extensions) directly from the origin on your machine and return them verbatim. The origin sees your IP; with `false` Firecrawl (first) and Tavily read the raw URL instead, and damaged copies are flagged |
+| `GROK_FETCH_SPECIALISTS` | No | `auto` | Domain-specific API extractors in `web_fetch`: `auto` (default, also `true`) uses zero-cost API extractors first for GitHub repos/issues/PRs/releases/gists, Hugging Face, Hacker News, and Stack Overflow, and falls back to PyPI/npm/Crates/NuGet/Wikipedia/MediaWiki when extractors fail or are unconfigured; `all` tries all specialists first; `fallback` only on extractor failure; `off`/`false` disables |
+| `GROK_FETCH_SPECIALIST_TIMEOUT_S` | No | `15` | Timeout (seconds, min 3) for specialist API requests in `web_fetch` |
 | `GROK_FETCH_MAX_AGE_S` | No | `0` | Oldest Firecrawl cache entry accepted (seconds, sent as `maxAge`). `0` always scrapes fresh; without it Firecrawl serves cached copies up to 2 days old. A cache hit costs the same 1 credit as a fresh scrape ([docs](https://docs.firecrawl.dev/features/fast-scraping)) |
 | `GROK_MAP_REGEX_TIMEOUT_S` | No | `2` | Time limit (seconds, 0.5-60, waiting for a free matcher included) of `web_map`'s local `select_domains` matching, which runs in a separate process that is killed when the limit is reached; the results then come back unfiltered with a `scope_note` |
 | `TAVILY_EXTRACT_TIMEOUT_S` | No | `30` | Tavily extract timeout (seconds) |

@@ -15,26 +15,26 @@ try:
     from grok_search.providers.grok import GrokResponse, GrokSearchProvider, GrokUpstreamError
     from grok_search.logger import log_info, log_error, logger
     from grok_search.config import config, mask_url
-    from grok_search.sources import SourcesCache, consulted_identities, document_identity, merge_sources, new_session_id, sources_from_annotations, sources_from_text, split_answer_and_sources, url_identity as _url_identity
+    from grok_search.sources import SourcesCache, consulted_identities, document_identity, merge_sources, new_session_id, sanitize_answer_text, sources_from_annotations, sources_from_text, split_answer_and_sources, url_identity as _url_identity
     from grok_search.planning import engine as planning_engine, _split_csv
     from grok_search.throttle import breaker, BreakerOpen
     from grok_search.verify import compact_verification, verify_answer
     from grok_search.fetching import fetch_page, url_problem
     from grok_search.citations import normalize_citations
-    from grok_search.errors import ProviderError, classify_exception, redact, sanitize_no_proxy_env, summarize_error_body
+    from grok_search.errors import ProviderError, classify_exception, redact, retry_tavily_keys, sanitize_no_proxy_env, summarize_error_body
     from grok_search.models import ModelListCache, base_is_listed, check_model, model_kind, model_name_problem, non_chat_kind, remember_capabilities, routing_base, suggest_models
     from grok_search.platforms import resolve_platform
 except ImportError:
     from .providers.grok import GrokResponse, GrokSearchProvider, GrokUpstreamError
     from .logger import log_info, log_error, logger
     from .config import config, mask_url
-    from .sources import SourcesCache, consulted_identities, document_identity, merge_sources, new_session_id, sources_from_annotations, sources_from_text, split_answer_and_sources, url_identity as _url_identity
+    from .sources import SourcesCache, consulted_identities, document_identity, merge_sources, new_session_id, sanitize_answer_text, sources_from_annotations, sources_from_text, split_answer_and_sources, url_identity as _url_identity
     from .planning import engine as planning_engine, _split_csv
     from .throttle import breaker, BreakerOpen
     from .verify import compact_verification, verify_answer
     from .fetching import fetch_page, url_problem
     from .citations import normalize_citations
-    from .errors import ProviderError, classify_exception, redact, sanitize_no_proxy_env, summarize_error_body
+    from .errors import ProviderError, classify_exception, redact, retry_tavily_keys, sanitize_no_proxy_env, summarize_error_body
     from .models import ModelListCache, base_is_listed, check_model, model_kind, model_name_problem, non_chat_kind, remember_capabilities, routing_base, suggest_models
     from .platforms import resolve_platform
 
@@ -565,13 +565,15 @@ async def web_search(
     else:
         grok_result = await _safe_grok()
 
-    answer, grok_sources = split_answer_and_sources(grok_result.content)
+    raw_content = grok_result.content or ""
+    cleaned_content = sanitize_answer_text(raw_content) if "<think" in raw_content.lower() else raw_content
+    answer, grok_sources = split_answer_and_sources(cleaned_content)
     native_sources = sources_from_annotations(grok_result.annotations)
     citation_report = None
     if native_sources:
         # The full answer is kept (removing a sources section would shift offsets); repeated
         # markers are collapsed and every offset is checked against the text actually returned.
-        answer, native_sources, citation_report = normalize_citations(grok_result.content, native_sources)
+        answer, native_sources, citation_report = normalize_citations(cleaned_content, native_sources)
     elif answer:
         # No native citations: the answer is kept as written (only a pure link list under a sources
         # heading was split off).
@@ -662,6 +664,7 @@ async def web_search(
                 mailto=config.verify_mailto,
                 fake_ip=config.verify_fake_ip,
                 doh_url=config.verify_doh_url,
+                verify_tls=config.ssl_verify_enabled,
             )
             # compact (default): only what needs attention plus all counts; full: v1.12.0's complete listing.
             result["verification"] = verification if config.verify_detail == "full" else compact_verification(verification)
@@ -731,11 +734,10 @@ async def _call_tavily_search(query: str, max_results: int = 6, include_domains:
     import httpx
     if not config.tavily_enabled:
         raise ProviderError("tavily", "disabled", "TAVILY_ENABLED=false")
-    api_key = config.tavily_api_key
-    if not api_key:
+    keys = config.tavily_api_keys
+    if not keys:
         raise ProviderError("tavily", "not_configured", "TAVILY_API_KEY is not set")
     endpoint = f"{config.tavily_api_url.rstrip('/')}/search"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     body = {
         "query": query,
         "max_results": max_results,
@@ -745,11 +747,16 @@ async def _call_tavily_search(query: str, max_results: int = 6, include_domains:
     }
     if include_domains:
         body["include_domains"] = list(include_domains)
-    try:
-        async with httpx.AsyncClient(timeout=90.0) as client:
+
+    async def _send(api_key: str):
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        async with httpx.AsyncClient(timeout=90.0, verify=config.ssl_verify_enabled) as client:
             response = await client.post(endpoint, headers=headers, json=body)
             response.raise_for_status()
-            data = response.json()
+            return response.json()
+
+    try:
+        data = await retry_tavily_keys(keys, config.next_tavily_api_key, _send)
     except Exception as e:
         raise classify_exception("tavily", e) from e
     results = data.get("results") if isinstance(data, dict) else None
@@ -776,7 +783,7 @@ async def _call_firecrawl_search(query: str, limit: int = 14, include_domains: l
         query = f"{query} " + " OR ".join(f"site:{domain}" for domain in include_domains)
     body = {"query": query, "limit": limit}
     try:
-        async with httpx.AsyncClient(timeout=90.0) as client:
+        async with httpx.AsyncClient(timeout=90.0, verify=config.ssl_verify_enabled) as client:
             response = await client.post(endpoint, headers=headers, json=body)
             response.raise_for_status()
             data = response.json()
@@ -1305,12 +1312,11 @@ async def _call_tavily_map(url: str, instructions: str = None, max_depth: int = 
         return _map_failure(ProviderError("tavily", "disabled", "TAVILY_ENABLED=false"),
                             "配置错误: Tavily 已禁用（TAVILY_ENABLED=false），web_map 不可用")
     api_url = config.tavily_api_url
-    api_key = config.tavily_api_key
-    if not api_key:
+    keys = config.tavily_api_keys
+    if not keys:
         return _map_failure(ProviderError("tavily", "not_configured", "TAVILY_API_KEY is not set"),
                             "配置错误: TAVILY_API_KEY 未配置，请设置环境变量 TAVILY_API_KEY")
     endpoint = f"{api_url.rstrip('/')}/map"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     body = {"url": url, "max_depth": max_depth, "max_breadth": max_breadth, "limit": limit,
             "timeout": timeout, "allow_external": bool(allow_external)}
     if instructions:
@@ -1320,12 +1326,16 @@ async def _call_tavily_map(url: str, instructions: str = None, max_depth: int = 
         cleaned = list(dict.fromkeys(v.strip() for v in values or [] if isinstance(v, str) and v.strip()))
         if cleaned:
             body[key] = cleaned
-    try:
-        async with httpx.AsyncClient(timeout=float(timeout + 10)) as client:
+    async def _send(api_key: str):
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        async with httpx.AsyncClient(timeout=float(timeout + 10), verify=config.ssl_verify_enabled) as client:
             response = await client.post(endpoint, headers=headers, json=body)
             response.raise_for_status()
-            data = response.json()
-            base_url, results, response_time = data.get("base_url", ""), data.get("results", []), data.get("response_time", 0)
+            return response.json()
+
+    try:
+        data = await retry_tavily_keys(keys, config.next_tavily_api_key, _send)
+        base_url, results, response_time = data.get("base_url", ""), data.get("results", []), data.get("response_time", 0)
     except Exception as e:
         error = classify_exception("tavily", e)
         if isinstance(e, httpx.TimeoutException):
@@ -1488,7 +1498,7 @@ async def get_config_info() -> str:
         start_time = time.time()
         for attempt in range(_CONNECTION_TEST_ATTEMPTS):
             try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
+                async with httpx.AsyncClient(timeout=10.0, verify=config.ssl_verify_enabled) as client:
                     response = await client.get(
                         models_url,
                         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},

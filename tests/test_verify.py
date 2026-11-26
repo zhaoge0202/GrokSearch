@@ -319,7 +319,7 @@ async def test_fake_ip_answers_are_reported_not_requested(monkeypatch, dns):
 @pytest.mark.asyncio
 async def test_dns_failure_is_unresolved(monkeypatch, dns):
     import socket
-    dns["gone.example.test"] = socket.gaierror(-2, "Name or service not known")
+    dns["gone.example.test"] = socket.gaierror(socket.EAI_NONAME, "Name or service not known")
     hits = []
     mock_verify_client(monkeypatch, recording_handler(hits))
     result = await verify.verify_answer("x", [{"url": "https://gone.example.test/"}], check_urls=True, timeout_s=5)

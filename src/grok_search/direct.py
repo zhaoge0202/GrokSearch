@@ -535,9 +535,9 @@ async def fetch_direct(url: str) -> DirectPage:
     try:
         first = httpx.URL(url)
         first_host = first.raw_host.decode("ascii", "replace")  # as the guard and BlockedAddress name it
-        async with httpx.AsyncClient(timeout=httpx.Timeout(_verify.DOH_TIMEOUT_S)) as doh_client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(_verify.DOH_TIMEOUT_S), verify=config.ssl_verify_enabled) as doh_client:
             doh = _verify.DohResolver(config.verify_doh_url, doh_client) if fake_ip == "doh" else None
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, headers=headers) as client:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, verify=config.ssl_verify_enabled, headers=headers) as client:
                 if not trusted_host(first_host) and _through_proxy(client, first):
                     raise DirectSkipped(f"{first_host} is reached through a proxy, which resolves the name itself; "
                                         "only well-known code hosts are downloaded directly through a proxy")

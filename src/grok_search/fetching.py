@@ -52,9 +52,10 @@ import httpx
 
 from .config import config
 from .direct import DIRECT_MAX_BYTES, classify_target, code_degradation, fetch_direct, links_like_a_page
-from .errors import PageStatusError, ProviderError, classify_exception
+from .errors import PageStatusError, ProviderError, classify_exception, retry_tavily_keys
 from .interstitial import WALL_MAX_CHARS, is_interstitial, markdown_title, url_key
 from .logger import log_info
+from .specialists import FALLBACK_SOURCE_TYPES, PRIORITY_SOURCE_TYPES, SourceRouter, SourceType
 from . import verify as _verify
 from .verify import address_problem, arxiv_get, literal_address
 
@@ -103,20 +104,24 @@ async def _call_tavily_extract(url: str) -> str | None:
     """Tavily Extract. Returns the page text; raises ProviderError for every failure."""
     if not config.tavily_enabled:
         raise ProviderError("tavily", "disabled", "TAVILY_ENABLED=false")
-    api_key = config.tavily_api_key
-    if not api_key:
+    keys = config.tavily_api_keys
+    if not keys:
         raise ProviderError("tavily", "not_configured", "TAVILY_API_KEY is not set")
     endpoint = f"{config.tavily_api_url.rstrip('/')}/extract"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     # format=text was measured worse for code (it also drops "#" from "#include" and turns "*" into "\\"),
     # and extract_depth=advanced returned the same text, so code files go to the direct download and
     # Firecrawl first instead. Tavily has no freshness parameter (docs.tavily.com, Extract endpoint).
     body = {"urls": [url], "format": "markdown"}
-    try:
-        async with httpx.AsyncClient(timeout=config.tavily_extract_timeout_s) as client:
+
+    async def _send(api_key: str):
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        async with httpx.AsyncClient(timeout=config.tavily_extract_timeout_s, verify=config.ssl_verify_enabled) as client:
             response = await client.post(endpoint, headers=headers, json=body)
             response.raise_for_status()
-            data = response.json()
+            return response.json()
+
+    try:
+        data = await retry_tavily_keys(keys, config.next_tavily_api_key, _send)
     except Exception as e:
         raise classify_exception("tavily", e) from e
     if not isinstance(data, dict):
@@ -175,7 +180,7 @@ async def _call_firecrawl_scrape(url: str, ctx=None, page: dict | None = None) -
             "maxAge": max_age_ms,
         }
         try:
-            async with httpx.AsyncClient(timeout=90.0) as client:
+            async with httpx.AsyncClient(timeout=90.0, verify=config.ssl_verify_enabled) as client:
                 response = await client.post(endpoint, headers=headers, json=body)
                 response.raise_for_status()
                 data = response.json()
@@ -216,7 +221,7 @@ async def _fetch_arxiv_abs(arxiv_id: str) -> str | None:
         return cached
     budget = config.fetch_arxiv_budget_s
     try:
-        async with httpx.AsyncClient(timeout=budget, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=budget, follow_redirects=True, verify=config.ssl_verify_enabled) as client:
             response = await asyncio.wait_for(arxiv_get(client, {"id_list": arxiv_id, "max_results": 1}), timeout=budget)
     except asyncio.TimeoutError as e:  # the budget (spacing gate, retry and request), not a single read
         raise ProviderError("arxiv-api", "timeout", f"no answer within the {budget:g} s budget of the arXiv fast path") from e
@@ -316,7 +321,7 @@ async def _fetch_arxiv_datacite(arxiv_id: str) -> str:
     doi = f"10.48550/arXiv.{base}"
     budget = config.fetch_arxiv_budget_s
     try:
-        async with httpx.AsyncClient(timeout=budget, follow_redirects=False, headers={"User-Agent": "grok-search-fetch/1.12"}) as client:
+        async with httpx.AsyncClient(timeout=budget, follow_redirects=False, verify=config.ssl_verify_enabled, headers={"User-Agent": "grok-search-fetch/1.12"}) as client:
             response = await asyncio.wait_for(_verify._registry_get(
                 client, _verify._registry_url(_verify.DATACITE_API, doi), headers={"Accept": "application/vnd.api+json"},
             ), timeout=budget)
@@ -927,6 +932,40 @@ def _still_a_file(error: ProviderError, strong: bool) -> bool:
     return strong or not isinstance(error, PageStatusError)
 
 
+async def _try_specialist(url: str, *, kinds: frozenset[SourceType] | None, errors: list[ProviderError], notes: list[str]) -> tuple[SourceType, str] | None:
+    """Try matching domain-specialist API extractor (e.g. GitHub/HuggingFace/HN/SO/PyPI/npm)."""
+    router = SourceRouter(
+        github_token=config.github_token,
+        hf_token=config.hf_token,
+        verify_tls=config.ssl_verify_enabled,
+    )
+    extractor = router.resolve(url, kinds=kinds)
+    if extractor is None:
+        return None
+    kind = extractor.kind()
+    timeout = config.fetch_specialist_timeout_s
+    try:
+        async with httpx.AsyncClient(timeout=timeout, verify=config.ssl_verify_enabled, follow_redirects=True) as client:
+            matched = await router.fetch(url, timeout, kinds=kinds, client=client)
+    except Exception as e:
+        err = classify_exception(f"specialist:{kind.value}", e)
+        errors.append(err)
+        notes.append(f"specialist:{kind.value}:{err.category}")
+        return None
+    if matched is None:
+        notes.append(f"specialist:{kind.value}:miss")
+        return None
+    return matched
+
+
+def _specialist_result(kind: SourceType, spec_text: str) -> tuple[str, str, dict]:
+    """Normalize a specialist result, preserving verbatim text for Gists."""
+    spec_provider = f"specialist:{kind.value}"
+    if kind == SourceType.GITHUB_GIST:
+        return spec_text, spec_provider, {}
+    return _page_result(spec_text, spec_provider, {})
+
+
 async def _fetch_fresh(url: str, ctx=None):
     errors: list[ProviderError] = []
     notes: list[str] = []
@@ -974,6 +1013,16 @@ async def _fetch_fresh(url: str, ctx=None):
                 # Only the extension says file, and most such URLs behind a proxy are pages
                 # (en.wikipedia.org/wiki/Node.js): Tavily first, its copy checked for code damage.
                 maybe_file = True
+        spec_mode = config.fetch_specialists_mode
+        if not code and spec_mode in ("auto", "all"):
+            primary_kinds = None if spec_mode == "all" else PRIORITY_SOURCE_TYPES
+            matched = await _try_specialist(url, kinds=primary_kinds, errors=errors, notes=notes)
+            if matched is not None:
+                kind, spec_text = matched
+                notes.append(f"specialist:{kind.value}:ok")
+                notes_out = [] if all(n.endswith(":ok") for n in notes) else notes
+                res_text, res_provider, res_info = _specialist_result(kind, spec_text)
+                return res_text, res_provider, notes_out, errors, res_info
         if code:
             text, provider, info = await _extract_exact(extract_url, ctx, errors, notes, code=True,
                                                         strong=bool(target and target.strong))
@@ -986,6 +1035,13 @@ async def _fetch_fresh(url: str, ctx=None):
                 errors.remove(direct_error)
                 if f"direct:{direct_error.category}" in notes:
                     notes.remove(f"direct:{direct_error.category}")
+            if text is None and spec_mode in ("auto", "fallback"):
+                fallback_kinds = FALLBACK_SOURCE_TYPES if spec_mode == "auto" else None
+                matched = await _try_specialist(url, kinds=fallback_kinds, errors=errors, notes=notes)
+                if matched is not None:
+                    kind, spec_text = matched
+                    notes.append(f"specialist:{kind.value}:ok")
+                    text, provider, info = _specialist_result(kind, spec_text)
     if notes and all(note.endswith(":ok") for note in notes):
         notes = []  # nothing notable happened
     return text, provider, notes, errors, info

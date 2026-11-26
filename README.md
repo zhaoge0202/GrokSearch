@@ -90,7 +90,7 @@ claude mcp add-json grok-search --scope user '{
   "command": "uvx",
   "args": [
     "--from",
-    "git+https://github.com/Cody-Xue/GrokSearch@main",
+    "git+https://github.com/zhaoge0202/GrokSearch@main",
     "grok-search"
   ],
   "env": {
@@ -120,7 +120,7 @@ claude mcp add-json grok-search --scope user '{
   "args": [
     "--native-tls",
     "--from",
-    "git+https://github.com/Cody-Xue/GrokSearch@main",
+    "git+https://github.com/zhaoge0202/GrokSearch@main",
     "grok-search"
   ],
   "env": {
@@ -141,11 +141,14 @@ claude mcp add-json grok-search --scope user '{
 | `GROK_API_URL` | ✅ | - | Grok API 地址（OpenAI 兼容格式）；首尾空白与末尾的 `/` 会被忽略（`https://host/v1/` 也可用） |
 | `GROK_API_KEY` | ✅ | - | Grok API 密钥；首尾空白会被忽略 |
 | `GROK_MODEL` | ❌ | `grok-4.20-multi-agent-0309(high)` | 默认模型（设置后优先于 `~/.config/grok-search/config.json` 与 `switch_model`；空值视为未设置）。内置默认值是多智能体模型、推理强度 high：`(high)` 是 CLIProxyAPI 风格的思考后缀，不支持这种后缀的网关请设置 `GROK_MODEL`；网关的 `/models` 列表里没有当前模型时，`get_config_info` 的 `config_warnings` 会提示并给出相近的可用模型。费用提示：多智能体/高推理档位（包括这个默认值）每次搜索实测消耗 50 万–160 万 prompt tokens（约 0.5–0.9 美元）；日常查询建议用轻量模型，如 `grok-4.7`（本版实测每次约 1.9 万–13 万），设为 `GROK_MODEL` 或按次传 `web_search(model=...)` |
-| `TAVILY_API_KEY` | ❌ | - | Tavily API 密钥（用于 web_fetch / web_map） |
+| `TAVILY_API_KEY` | ❌ | - | Tavily API 密钥（用于 web_fetch / web_map / extra_sources；也支持逗号分隔多 key） |
+| `TAVILY_API_KEYS` | ❌ | - | Tavily 多密钥池（逗号/分号/换行分隔，优先于 `TAVILY_API_KEY`），轮询分配并在 401/429/432 时自动故障转移 |
 | `TAVILY_API_URL` | ❌ | `https://api.tavily.com` | Tavily API 地址 |
 | `TAVILY_ENABLED` | ❌ | `true` | 是否启用 Tavily；`false` 时 `web_fetch`、`web_map`、`extra_sources` 都不会调用 Tavily（即使配置了 key） |
 | `FIRECRAWL_API_KEY` | ❌ | - | Firecrawl API 密钥（`web_fetch` 默认先用它现抓普通网页，并读取代码文件；`extra_sources` 的第二个引擎） |
 | `FIRECRAWL_API_URL` | ❌ | `https://api.firecrawl.dev/v2` | Firecrawl API 地址 |
+| `GITHUB_TOKEN` | ❌ | - | 可选 GitHub Personal Access Token（提升 `web_fetch` 抓取 GitHub Issue/PR/Release/Gist/仓库的 API 配额并支持私有仓库） |
+| `HF_TOKEN` | ❌ | - | 可选 Hugging Face Token（用于 `web_fetch` 访问受限模型/数据集/Space 卡片） |
 | `GROK_DEBUG` | ❌ | `false` | 调试模式（日志会记录完整的提示词与回答）。进度消息（如 `Begin Fetch`、`Fetch Finished`）只在开启时写入日志并推送给客户端；警告与错误始终写入并推送；客户端通知失败（如连接已关闭）不会让工具失败 |
 | `GROK_LOG_LEVEL` | ❌ | `INFO` | 日志级别 |
 | `GROK_LOG_DIR` | ❌ | `logs` | 日志目录；相对路径位于 `~/.config/grok-search` 下，不可用时改用私有临时目录（绝不写到工作目录）。每天一个文件 `grok_search_YYYYMMDD.log`，运行中的服务器过午夜自动换文件 |
@@ -154,7 +157,9 @@ claude mcp add-json grok-search --scope user '{
 | `GROK_RETRY_MULTIPLIER` | ❌ | `1` | 重试退避乘数 |
 | `GROK_RETRY_MAX_WAIT` | ❌ | `10` | 重试最大等待秒数 |
 | `GROK_RETRY_BUDGET_S` | ❌ | `45` | 单次调用重试总等待预算（秒），上游 Retry-After 超出预算时立即放弃；`0` 关闭。只计重试之间的等待，整次调用由 `GROK_SEARCH_TIMEOUT_S` 限定 |
-| `GROK_API_MODE` | ❌ | `chat` | 上游接口：`chat` 调用 `/chat/completions`；`responses` 调用 `/responses`（Responses API：流式事件、`store: false`，xAI 与 CLIProxyAPI 支持，其他网关不一定支持）。`(high)` 等思考后缀在两种接口下都由网关转换为推理强度；无法识别的值按 `chat` 处理并列入 `config_warnings` |
+| `GROK_API_MODE` | ❌ | `chat` | 上游接口：`chat` 调用 `/chat/completions`；`responses` 调用 `/responses`（Responses API：流式事件、`store: false`）；`auto` 先尝试 `/responses`，遇端点不支持（404/405/501 等）自动回退并记忆为 `/chat/completions`。无法识别的值按 `chat` 处理并列入 `config_warnings` |
+| `GROK_REASONING_EFFORT` | ❌ | 不设置 | `responses` 接口下单次请求的 `reasoning.effort` 推理强度（如 `low` / `medium` / `high`）；未设置时不带该字段 |
+| `GROK_SSL_VERIFY` | ❌ | `true` | 是否验证出站 HTTPS 证书；设为 `false` 可跳过证书校验（适用于自签名内网代理） |
 | `GROK_READ_TIMEOUT_S` | ❌ | `180` | 等待 Grok 回答时单次读取允许的最长静默（秒，最小 5）。CLIProxyAPI 这类缓冲型网关在回答生成完之前不发送任何字节，所以它也限定了单次尝试的时长。读取超时最多重试一次，且只在剩余的 `GROK_SEARCH_TIMEOUT_S` 还够再等一整次时重试 |
 | `GROK_SEARCH_TIMEOUT_S` | ❌ | `300` | 一次 `web_search` 的 Grok 调用总时限（秒）：等待并发名额、每次尝试与每次重试等待都计入；`0` 关闭。超时返回 `error_type: timeout` |
 | `GROK_MAX_CONCURRENCY` | ❌ | `16` | 同时在途的 Grok 请求上限 |
@@ -181,6 +186,8 @@ claude mcp add-json grok-search --scope user '{
 | `GROK_FETCH_ARXIV_BUDGET_S` | ❌ | `8` | `web_fetch` 走 arXiv API 的总时限（秒，含 3 秒闸门与一次重试）；限流、超时、网络或 5xx 失败后 2 分钟内跳过 arXiv API（`attempts=arxiv-api:cooldown`）。arXiv API 失败时先用 DataCite 的记录生成摘要页（免费），再依次 Firecrawl、Tavily |
 | `GROK_FETCH_SNAPSHOT_TTL_S` | ❌ | `900` | `web_fetch` 分页快照的空闲有效期（秒），过期后需从 `offset=0` 重新抓取 |
 | `GROK_FETCH_DIRECT` | ❌ | `true` | 文本/代码文件（raw、gist、文件页、代码/配置/文本扩展名）由本机直接从源站下载并原样返回。源站会看到你的 IP；设为 `false` 时这些文件改由 Firecrawl（优先）和 Tavily 读取 raw 地址，损坏的副本会被标出 |
+| `GROK_FETCH_SPECIALISTS` | ❌ | `auto` | `web_fetch` 垂直站点 API 抽取器：`auto`（默认，兼容 `true`）优先对 GitHub 仓库/Issue/PR/Release/Gist、HuggingFace、Hacker News、Stack Overflow 走零成本结构化 API，并在无付费 key 或失败时对 PyPI/npm/Crates/NuGet/Wikipedia/MediaWiki 兜底；`all` 全部优先走 API；`fallback` 仅失败后兜底；`off`/`false` 关闭 |
+| `GROK_FETCH_SPECIALIST_TIMEOUT_S` | ❌ | `15` | 垂直站点 API 抽取器单次请求超时（秒，最小 3） |
 | `GROK_FETCH_MAX_AGE_S` | ❌ | `0` | Firecrawl 抓取时接受的最长缓存时间（秒，作为 `maxAge` 发送）。`0` 总是现抓；不设时 Firecrawl 自身默认最多返回 2 天前的缓存。缓存命中与现抓同样消耗 1 credit（[文档](https://docs.firecrawl.dev/features/fast-scraping)） |
 | `GROK_MAP_REGEX_TIMEOUT_S` | ❌ | `2` | `web_map` 在本地按 `select_domains` 匹配主机名的时限（秒，0.5–60，含等待空闲匹配进程的时间）。匹配在独立子进程中进行，到时即结束该进程，结果不做本地过滤并附 `scope_note` |
 | `TAVILY_EXTRACT_TIMEOUT_S` | ❌ | `30` | Tavily 提取超时（秒） |

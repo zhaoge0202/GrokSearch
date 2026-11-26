@@ -228,7 +228,7 @@ def base_is_listed(base: str, models) -> bool:
 
 
 async def fetch_available_models(api_url: str, api_key: str, timeout_s: float = 10.0) -> list[str]:
-    async with httpx.AsyncClient(timeout=timeout_s) as client:
+    async with httpx.AsyncClient(timeout=timeout_s, verify=config.ssl_verify_enabled) as client:
         response = await client.get(
             f"{api_url.rstrip('/')}/models",
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},

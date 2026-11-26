@@ -1587,6 +1587,7 @@ async def verify_answer(
     max_dois: int = 30,
     fake_ip: str = "skip",
     doh_url: str = DEFAULT_DOH_URL,
+    verify_tls: bool = True,
 ) -> dict:
     answer = answer or ""
     deadline = time.monotonic() + timeout_s
@@ -1674,9 +1675,9 @@ async def verify_answer(
     # Registry lookups go to fixed hosts and never follow redirects; only the URL checks, whose targets come
     # from the answer, are guarded. URL checks follow redirects themselves (check_url) so that no redirect
     # body is read unbounded.
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, headers=registry_headers) as client, \
-            httpx.AsyncClient(timeout=httpx.Timeout(DOH_TIMEOUT_S), headers=headers) as doh_client, \
-            httpx.AsyncClient(timeout=timeout, follow_redirects=False, headers=headers,
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, verify=verify_tls, headers=registry_headers) as client, \
+            httpx.AsyncClient(timeout=httpx.Timeout(DOH_TIMEOUT_S), verify=verify_tls, headers=headers) as doh_client, \
+            httpx.AsyncClient(timeout=timeout, follow_redirects=False, verify=verify_tls, headers=headers,
                               event_hooks={"request": [_destination_guard(fake_ip, DohResolver(doh_url, doh_client) if fake_ip == "doh" else None)]}) as url_client:
 
         async def from_datacite(idv: str, failed: dict):
