@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grok-search"
-version = "0.1.0"
+version = "1.13.1"
 description = "MCP server for AI model search capabilities"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "fastmcp>=2.3.0",
+    "fastmcp>=2.11.0",
     "httpx[socks]>=0.28.0",
     "mcp[cli]>=1.21.2",
     "tenacity>=8.0.0",
@@ -26,3 +26,10 @@ where = ["src"]
 
 [project.scripts]
 grok-search = "grok_search.server:main"
+
+[tool.uv]
+# Rebuild whenever sources change; by default uv only watches pyproject.toml for local paths.
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
