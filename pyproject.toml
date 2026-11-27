@@ -16,6 +16,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+local = [
+    "trafilatura>=1.12.0",
+]
+http = [
+    "uvicorn>=0.30.0",
+    "starlette>=0.38.0",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
@@ -26,6 +33,7 @@ where = ["src"]
 
 [project.scripts]
 grok-search = "grok_search.server:main"
+grok-search-research = "grok_search.deep_research:cli_main"
 
 [tool.uv]
 # Rebuild whenever sources change; by default uv only watches pyproject.toml for local paths.

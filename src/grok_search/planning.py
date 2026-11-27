@@ -14,7 +14,7 @@ class IntentOutput(BaseModel):
         description="realtime=today, recent=days/weeks, historical=months+, irrelevant=timeless"
     )
     domain: Optional[str] = Field(default=None, description="Specific domain if identifiable")
-    premise_valid: Optional[bool] = Field(default=None, description="False if the question contains a flawed assumption")
+    premise_valid: bool = Field(default=True, description="False if the question contains a flawed assumption")
     ambiguities: Optional[list[str]] = Field(default=None, description="Unresolved ambiguities that may affect search direction")
     unverified_terms: Optional[list[str]] = Field(
         default=None,
@@ -93,6 +93,14 @@ REQUIRED_PHASES: dict[int, set[str]] = {
 
 _ACCUMULATIVE_LIST_PHASES = {"query_decomposition", "tool_selection"}
 _MERGE_STRATEGY_PHASE = "search_strategy"
+_PHASE_PREDECESSORS: dict[str, tuple[str, ...]] = {
+    "intent_analysis": (),
+    "complexity_assessment": ("intent_analysis",),
+    "query_decomposition": ("complexity_assessment",),
+    "search_strategy": ("query_decomposition",),
+    "tool_selection": ("search_strategy",),
+    "execution_order": ("tool_selection",),
+}
 
 # Schema each phase's data must satisfy (search_strategy: StrategyOutput on the first call, StrategyUpdate after).
 PHASE_MODELS: dict[str, type[BaseModel]] = {
@@ -176,6 +184,10 @@ class PlanningEngine:
     def get_session(self, session_id: str) -> PlanningSession | None:
         return self._sessions.get(session_id)
 
+    def reset(self) -> None:
+        """Clear all recorded planning sessions."""
+        self._sessions.clear()
+
     def process_phase(
         self,
         phase: str,
@@ -190,6 +202,17 @@ class PlanningEngine:
         target = revises_phase if is_revision and revises_phase else phase
         if target not in PHASE_NAMES:
             return {"error": f"Unknown phase: {target}. Valid: {', '.join(PHASE_NAMES)}"}
+
+        predecessors = _PHASE_PREDECESSORS.get(target, ())
+        if predecessors and not is_revision:
+            completed = set(existing_session.phases.keys()) if existing_session is not None else set()
+            missing = [p for p in predecessors if p not in completed]
+            if missing:
+                return {
+                    "error": f"Cannot record {target} before completing prerequisite phase(s): {', '.join(missing)}",
+                    "phase": target,
+                    "missing_phases": missing,
+                }
 
         # Validate before anything is created or changed, so a rejected call leaves no trace.
         problems = []

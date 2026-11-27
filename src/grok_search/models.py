@@ -42,6 +42,7 @@ import httpx
 
 from .config import apply_online_suffix, config, uses_online_suffix
 from .errors import ProviderError, classify_exception
+from .http_pool import acquire_client
 
 # Values CPA accepts inside the parentheses besides a numeric token budget (case-insensitive).
 THINKING_LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max", "auto", "none")
@@ -228,10 +229,15 @@ def base_is_listed(base: str, models) -> bool:
 
 
 async def fetch_available_models(api_url: str, api_key: str, timeout_s: float = 10.0) -> list[str]:
-    async with httpx.AsyncClient(timeout=timeout_s, verify=config.ssl_verify_enabled) as client:
+    headers = {
+        **config.extra_headers,
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    async with acquire_client(httpx.AsyncClient, timeout=timeout_s, verify=config.ssl_verify_enabled) as client:
         response = await client.get(
             f"{api_url.rstrip('/')}/models",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            headers=headers,
         )
         response.raise_for_status()
         data = response.json()

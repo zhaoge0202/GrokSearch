@@ -38,8 +38,11 @@ Host names are not resolved for this check; the direct download resolves them an
 verification layer's destination guard before every request.
 """
 import asyncio
+import hashlib
 import html
 import json
+import os
+from pathlib import Path
 import re
 import time
 import uuid
@@ -52,7 +55,9 @@ import httpx
 
 from .config import config
 from .direct import DIRECT_MAX_BYTES, classify_target, code_degradation, fetch_direct, links_like_a_page
-from .errors import PageStatusError, ProviderError, classify_exception, retry_tavily_keys
+from .errors import PageStatusError, ProviderError, classify_exception, retry_provider_keys, retry_tavily_keys
+from .http_pool import acquire_client
+from .providers.external import exa_extract, fetch_local_html_page, tinyfish_extract
 from .interstitial import WALL_MAX_CHARS, is_interstitial, markdown_title, url_key
 from .logger import log_info
 from .specialists import FALLBACK_SOURCE_TYPES, PRIORITY_SOURCE_TYPES, SourceRouter, SourceType
@@ -115,13 +120,19 @@ async def _call_tavily_extract(url: str) -> str | None:
 
     async def _send(api_key: str):
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=config.tavily_extract_timeout_s, verify=config.ssl_verify_enabled) as client:
+        async with acquire_client(httpx.AsyncClient, timeout=config.tavily_extract_timeout_s, verify=config.ssl_verify_enabled) as client:
             response = await client.post(endpoint, headers=headers, json=body)
             response.raise_for_status()
             return response.json()
 
     try:
-        data = await retry_tavily_keys(keys, config.next_tavily_api_key, _send)
+        data = await retry_tavily_keys(
+            keys,
+            config.next_tavily_api_key,
+            _send,
+            pool=config.key_pool("tavily"),
+            cooldown_s=config.key_cooldown_s,
+        )
     except Exception as e:
         raise classify_exception("tavily", e) from e
     if not isinstance(data, dict):
@@ -162,11 +173,10 @@ async def _call_firecrawl_scrape(url: str, ctx=None, page: dict | None = None) -
     redirects, the page title, the content type and the cache state are stored in page, when given.
     maxAge (GROK_FETCH_MAX_AGE_S, default 0) keeps Firecrawl from answering with its cached copy:
     without it Firecrawl serves copies up to 2 days old (https://docs.firecrawl.dev/features/fast-scraping)."""
-    api_key = config.firecrawl_api_key
-    if not api_key:
+    keys = config.firecrawl_api_keys
+    if not keys:
         raise ProviderError("firecrawl", "not_configured", "FIRECRAWL_API_KEY is not set")
     endpoint = f"{config.firecrawl_api_url.rstrip('/')}/scrape"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     max_retries = max(1, config.retry_max_attempts)
     max_age_ms = int(config.fetch_max_age_s * 1000)
     if page is not None:
@@ -179,11 +189,23 @@ async def _call_firecrawl_scrape(url: str, ctx=None, page: dict | None = None) -
             "waitFor": (attempt + 1) * 1500,
             "maxAge": max_age_ms,
         }
-        try:
-            async with httpx.AsyncClient(timeout=90.0, verify=config.ssl_verify_enabled) as client:
+
+        async def _send(api_key: str):
+            headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+            async with acquire_client(httpx.AsyncClient, timeout=90.0, verify=config.ssl_verify_enabled) as client:
                 response = await client.post(endpoint, headers=headers, json=body)
                 response.raise_for_status()
-                data = response.json()
+                return response.json()
+
+        try:
+            data = await retry_provider_keys(
+                "firecrawl",
+                keys,
+                config.next_firecrawl_api_key,
+                _send,
+                pool=config.key_pool("firecrawl"),
+                cooldown_s=config.key_cooldown_s,
+            )
         except Exception as e:
             raise classify_exception("firecrawl", e) from e
         if isinstance(data, dict) and data.get("success") is False:
@@ -221,7 +243,7 @@ async def _fetch_arxiv_abs(arxiv_id: str) -> str | None:
         return cached
     budget = config.fetch_arxiv_budget_s
     try:
-        async with httpx.AsyncClient(timeout=budget, follow_redirects=True, verify=config.ssl_verify_enabled) as client:
+        async with acquire_client(httpx.AsyncClient, timeout=budget, follow_redirects=True, verify=config.ssl_verify_enabled) as client:
             response = await asyncio.wait_for(arxiv_get(client, {"id_list": arxiv_id, "max_results": 1}), timeout=budget)
     except asyncio.TimeoutError as e:  # the budget (spacing gate, retry and request), not a single read
         raise ProviderError("arxiv-api", "timeout", f"no answer within the {budget:g} s budget of the arXiv fast path") from e
@@ -321,7 +343,13 @@ async def _fetch_arxiv_datacite(arxiv_id: str) -> str:
     doi = f"10.48550/arXiv.{base}"
     budget = config.fetch_arxiv_budget_s
     try:
-        async with httpx.AsyncClient(timeout=budget, follow_redirects=False, verify=config.ssl_verify_enabled, headers={"User-Agent": "grok-search-fetch/1.12"}) as client:
+        async with acquire_client(
+            httpx.AsyncClient,
+            timeout=budget,
+            follow_redirects=False,
+            verify=config.ssl_verify_enabled,
+            headers={"User-Agent": "grok-search-fetch/1.12"},
+        ) as client:
             response = await asyncio.wait_for(_verify._registry_get(
                 client, _verify._registry_url(_verify.DATACITE_API, doi), headers={"Accept": "application/vnd.api+json"},
             ), timeout=budget)
@@ -558,9 +586,12 @@ def _info_fields(info: dict | None) -> str:
     if not info:
         return ""
     out = ""
-    for key in ("content_type", "charset", "status", "cache", "cached_at", "images_stripped"):
+    for key in ("content_type", "charset", "status", "cache", "cached_at", "images_stripped", "raw_path", "sha256"):
         if info.get(key) not in (None, ""):
-            out += f" {key}={info[key]}"
+            val = str(info[key])
+            if key == "raw_path" and " " in val:
+                val = json.dumps(val, ensure_ascii=False)
+            out += f" {key}={val}"
     return out
 
 
@@ -732,6 +763,79 @@ async def _extract_page(url: str, ctx, errors: list, notes: list, *, maybe_file:
     return await _extract_page_cached(url, ctx, errors, notes, maybe_file=maybe_file)
 
 
+async def _cancel_task(task: asyncio.Task) -> None:
+    if not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+
+async def _hedged_live_race(url: str, ctx, errors: list, notes: list, *, maybe_file: bool):
+    """Run Firecrawl first; if it does not return within GROK_FETCH_HEDGE_DELAY, race Tavily in parallel."""
+    delay = config.fetch_hedge_delay_s
+    fc_errors: list = []
+    fc_notes: list = []
+    page: dict = {}
+    fc_task = asyncio.create_task(_try("firecrawl", _call_firecrawl_scrape(url, ctx, page), fc_errors, fc_notes))
+    if delay > 0 and config.tavily_active:
+        done, _ = await asyncio.wait({fc_task}, timeout=delay)
+    else:
+        await fc_task
+        done = {fc_task}
+
+    if fc_task in done:
+        fc_val = await fc_task
+        errors.extend(fc_errors)
+        notes.extend(fc_notes)
+        return fc_val, page, None, None
+
+    tv_errors: list = []
+    tv_notes: list = []
+    await log_info(ctx, f"Firecrawl exceeded {delay:g}s hedge delay; launching hedged Tavily...", config.debug_enabled)
+    tv_task = asyncio.create_task(_try("tavily", _call_tavily_extract(url), tv_errors, tv_notes))
+    try:
+        finished, pending = await asyncio.wait({fc_task, tv_task}, return_when=asyncio.FIRST_COMPLETED)
+        winner = next(iter(finished))
+        loser = tv_task if winner is fc_task else fc_task
+        if winner is fc_task:
+            fc_val = await fc_task
+            if fc_val is not None:
+                live_info = _page_info(url, page, fc_val)
+                as_file = maybe_file and not _is_html_info(live_info)
+                if not _judge(fc_val, live_info, url, as_file) and (as_file or len(fc_val) >= config.fetch_min_chars):
+                    await _cancel_task(tv_task)
+                    errors.extend(fc_errors)
+                    notes.extend(fc_notes + ["hedged:firecrawl"])
+                    return fc_val, page, None, False
+        else:
+            tv_val = await tv_task
+            if tv_val is not None:
+                tv_info = _tavily_info(tv_val)
+                as_file = maybe_file and not (len(tv_val) >= config.fetch_min_chars and links_like_a_page(tv_val))
+                if not _judge(tv_val, tv_info, url, as_file) and (as_file or len(tv_val) >= config.fetch_min_chars):
+                    await _cancel_task(fc_task)
+                    errors.extend(tv_errors)
+                    notes.extend(tv_notes + ["hedged:tavily"])
+                    return None, {}, tv_val, True
+
+        # Winner wasn't clean enough on its own: wait for the remaining task to complete comparison.
+        fc_val = await fc_task
+        tv_val = await tv_task
+        errors.extend(fc_errors)
+        errors.extend(tv_errors)
+        notes.extend(fc_notes)
+        notes.extend(tv_notes)
+        return fc_val, page, tv_val, True
+    except BaseException:
+        await _cancel_task(fc_task)
+        await _cancel_task(tv_task)
+        raise
+
+
 # A clean live copy shorter than GROK_FETCH_MIN_CHARS (a stub, or a page whose scripts did not run) gives way to
 # Tavily's cached copy only when that is at least this many times longer.
 CACHED_COPY_MIN_RATIO = 2
@@ -746,8 +850,11 @@ async def _extract_page_live(url: str, ctx, errors: list, notes: list, *, maybe_
     unless it is short and Tavily's is at least CACHED_COPY_MIN_RATIO times longer.
     maybe_file: Firecrawl's content type tells a file (anything but HTML, complete at any length and checked
     for code damage) from a page; when Firecrawl failed, Tavily's copy is judged as _extract_page_cached does."""
-    page: dict = {}
-    firecrawl = await _try("firecrawl", _call_firecrawl_scrape(url, ctx, page), errors, notes)
+    firecrawl, page, prefetched_tavily, tv_ran = await _hedged_live_race(url, ctx, errors, notes, maybe_file=maybe_file)
+    if tv_ran is True and firecrawl is None and prefetched_tavily is not None:
+        cached_info = _tavily_info(prefetched_tavily)
+        as_file = maybe_file and not (len(prefetched_tavily) >= config.fetch_min_chars and links_like_a_page(prefetched_tavily))
+        return (prefetched_tavily, "tavily", cached_info) if as_file else _page_result(prefetched_tavily, "tavily", cached_info)
     live_info: dict = {}
     live_problems: list[str] = []
     as_file = False
@@ -759,8 +866,13 @@ async def _extract_page_live(url: str, ctx, errors: list, notes: list, *, maybe_
             notes.append("firecrawl:ok")
             return (firecrawl, "firecrawl", live_info) if as_file else _page_result(firecrawl, "firecrawl", live_info)
         notes.append(f"firecrawl:{live_problems[0]}" if live_problems else f"firecrawl:short({len(firecrawl)})")
-    await log_info(ctx, "Firecrawl result missing, short, damaged or a bot check, trying Tavily...", config.debug_enabled)
-    tavily = await _try("tavily", _call_tavily_extract(url), errors, notes)
+    if tv_ran is False:
+        return (firecrawl, "firecrawl", live_info) if as_file else _page_result(firecrawl, "firecrawl", live_info)
+    if tv_ran is None:
+        await log_info(ctx, "Firecrawl result missing, short, damaged or a bot check, trying Tavily...", config.debug_enabled)
+        tavily = await _try("tavily", _call_tavily_extract(url), errors, notes)
+    else:
+        tavily = prefetched_tavily
     if tavily is None:
         if firecrawl is None:
             return None, "", {}
@@ -945,7 +1057,7 @@ async def _try_specialist(url: str, *, kinds: frozenset[SourceType] | None, erro
     kind = extractor.kind()
     timeout = config.fetch_specialist_timeout_s
     try:
-        async with httpx.AsyncClient(timeout=timeout, verify=config.ssl_verify_enabled, follow_redirects=True) as client:
+        async with acquire_client(httpx.AsyncClient, timeout=timeout, verify=config.ssl_verify_enabled, follow_redirects=True) as client:
             matched = await router.fetch(url, timeout, kinds=kinds, client=client)
     except Exception as e:
         err = classify_exception(f"specialist:{kind.value}", e)
@@ -1047,10 +1159,98 @@ async def _fetch_fresh(url: str, ctx=None):
     return text, provider, notes, errors, info
 
 
-async def fetch_page(url: str, max_chars: int = 0, offset: int = 0, ctx=None, snapshot_id: str = "") -> str:
+_FETCH_PROVIDERS = frozenset({"auto", "direct", "firecrawl", "tavily", "exa", "tinyfish", "local", "python"})
+
+
+def _save_raw_payload(text: str) -> tuple[str, str] | None:
+    """Persist full fetched text to a private raw directory and return (path, sha256)."""
+    raw_dir = config.fetch_raw_dir
+    if raw_dir is None:
+        return None
+    digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(raw_dir, 0o700)
+    except OSError:
+        pass
+    dest = raw_dir / f"{digest[:16]}.md"
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    except Exception:
+        raise
+    return str(dest), digest
+
+
+async def _fetch_by_provider(url: str, provider: str, ctx=None):
+    errors: list[ProviderError] = []
+    notes: list[str] = []
+    if provider == "direct":
+        page = await _try_direct(url, errors, notes)
+        if page is None:
+            return None, "", notes, errors, {}
+        return page.text, "direct", [], errors, _direct_info(url, page)
+    if provider in ("local", "python"):
+        try:
+            text, info = await fetch_local_html_page(url)
+            res_text, res_provider, res_info = _page_result(text, "local", info)
+            return res_text, res_provider, ["local:ok"], errors, res_info
+        except Exception as e:
+            err = classify_exception("local", e)
+            errors.append(err)
+            notes.append(f"local:{err.category}")
+            return None, "", notes, errors, {}
+    if provider == "firecrawl":
+        page: dict = {}
+        fc = await _try("firecrawl", _call_firecrawl_scrape(url, ctx, page), errors, notes)
+        if fc is None:
+            return None, "", notes, errors, {}
+        info = _page_info(url, page, fc)
+        notes.append("firecrawl:ok")
+        res_text, res_provider, res_info = _page_result(fc, "firecrawl", info)
+        return res_text, res_provider, notes, errors, res_info
+    if provider == "tavily":
+        tv = await _try("tavily", _call_tavily_extract(url), errors, notes)
+        if tv is None:
+            return None, "", notes, errors, {}
+        notes.append("tavily:ok")
+        res_text, res_provider, res_info = _page_result(tv, "tavily", _tavily_info(tv))
+        return res_text, res_provider, notes, errors, res_info
+    if provider == "exa":
+        ex = await _try("exa", exa_extract(url), errors, notes)
+        if ex is None:
+            return None, "", notes, errors, {}
+        notes.append("exa:ok")
+        res_text, res_provider, res_info = _page_result(ex, "exa", {})
+        return res_text, res_provider, notes, errors, res_info
+    if provider == "tinyfish":
+        tf = await _try("tinyfish", tinyfish_extract(url), errors, notes)
+        if tf is None:
+            return None, "", notes, errors, {}
+        notes.append("tinyfish:ok")
+        res_text, res_provider, res_info = _page_result(tf, "tinyfish", {})
+        return res_text, res_provider, notes, errors, res_info
+    return await _fetch_fresh(url, ctx)
+
+
+async def fetch_page(
+    url: str,
+    max_chars: int = 0,
+    offset: int = 0,
+    ctx=None,
+    snapshot_id: str = "",
+    *,
+    save_raw: bool = False,
+    provider: str = "auto",
+) -> str:
     url = (url or "").strip()
     offset = max(0, int(offset or 0))
     snapshot_id = (snapshot_id or "").strip()
+    chosen_provider = (provider or "auto").strip().lower()
+    if chosen_provider not in _FETCH_PROVIDERS:
+        valid = ", ".join(sorted(_FETCH_PROVIDERS))
+        return f"[web_fetch] error=bad_request reason=invalid_provider\n\n不支持的 provider: {provider!r}（可选: {valid}）"
 
     if snapshot_id:
         snap = SNAPSHOTS.get(snapshot_id)
@@ -1079,13 +1279,41 @@ async def fetch_page(url: str, max_chars: int = 0, offset: int = 0, ctx=None, sn
             "请从 offset=0 开始抓取，再按 next_offset 与 snapshot_id 翻页。"
         )
 
-    text, provider, notes, errors, info = await _fetch_fresh(url, ctx)
-    if text is None or (not text and provider != "direct"):  # an empty file downloaded directly is a result
+    text, used_provider, notes, errors, info = (
+        await _fetch_fresh(url, ctx) if chosen_provider == "auto" else await _fetch_by_provider(url, chosen_provider, ctx)
+    )
+    origin_gone = any(_origin_says_gone(e) for e in errors)
+    if chosen_provider == "auto" and text is None and not origin_gone:
+        enabled_extra = set(config.search_source_providers)
+        if "exa" in enabled_extra and config.exa_active:
+            ex = await _try("exa", exa_extract(url), errors, notes)
+            if ex is not None:
+                text, used_provider, info = _page_result(ex, "exa", {})
+        if text is None and "tinyfish" in enabled_extra and config.tinyfish_active:
+            tf = await _try("tinyfish", tinyfish_extract(url), errors, notes)
+            if tf is not None:
+                text, used_provider, info = _page_result(tf, "tinyfish", {})
+        if text is None and config.fetch_local_fallback:
+            try:
+                local_text, local_info = await fetch_local_html_page(url)
+                text, used_provider, info = _page_result(local_text, "local", local_info)
+            except Exception as e:
+                err = classify_exception("local", e)
+                errors.append(err)
+                notes.append(f"local:{err.category}")
+
+    if text is None or (not text and used_provider != "direct"):  # an empty file downloaded directly is a result
         await log_info(ctx, "Fetch Failed!", config.debug_enabled)
         return _failure_message(errors)
 
+    if save_raw or config.fetch_save_raw:
+        saved = _save_raw_payload(text)
+        if saved is not None:
+            info = dict(info)
+            info["raw_path"], info["sha256"] = saved
+
     limit = max_chars if max_chars and max_chars > 0 else _default_page_chars(text, 0)
-    sid = SNAPSHOTS.put(url, text, provider, info) if len(text) > limit else ""
-    await log_info(ctx, f"Fetch Finished ({provider})!", config.debug_enabled)
+    sid = SNAPSHOTS.put(url, text, used_provider, info) if len(text) > limit else ""
+    await log_info(ctx, f"Fetch Finished ({used_provider})!", config.debug_enabled)
     details = [e for e in errors if not e.skipped]
-    return _paginate(text, provider, max_chars, 0, snapshot_id=sid, notes=notes, info=info, details=details)
+    return _paginate(text, used_provider, max_chars, 0, snapshot_id=sid, notes=notes, info=info, details=details)

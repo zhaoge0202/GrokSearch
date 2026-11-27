@@ -6,6 +6,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from ..http_pool import acquire_client
+
 
 class SourceType(StrEnum):
     GITHUB_ISSUE = "github_issue"
@@ -170,7 +172,8 @@ class SourceRouter:
             if client is not None:
                 content = await extractor.fetch_render(client, cleaned)
             else:
-                async with httpx.AsyncClient(
+                async with acquire_client(
+                    httpx.AsyncClient,
                     timeout=timeout,
                     verify=self._verify_tls,
                     follow_redirects=True,

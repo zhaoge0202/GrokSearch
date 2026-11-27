@@ -40,8 +40,30 @@ CATEGORIES = {
 RETRYABLE_CATEGORIES = frozenset({"rate_limit", "timeout", "upstream_error", "network"})
 SKIP_CATEGORIES = frozenset({"disabled", "not_configured"})
 
-_SECRET_ENV = ("GROK_API_KEY", "TAVILY_API_KEY", "TAVILY_API_KEYS", "FIRECRAWL_API_KEY", "GITHUB_TOKEN", "HF_TOKEN")
-_MULTI_SECRET_ENV = frozenset({"TAVILY_API_KEY", "TAVILY_API_KEYS"})
+_SECRET_ENV = (
+    "GROK_API_KEY",
+    "GROK_API_KEYS",
+    "TAVILY_API_KEY",
+    "TAVILY_API_KEYS",
+    "FIRECRAWL_API_KEY",
+    "FIRECRAWL_API_KEYS",
+    "EXA_API_KEY",
+    "EXA_API_KEYS",
+    "TINYFISH_API_KEY",
+    "TINYFISH_API_KEYS",
+    "MCP_AUTH_TOKEN",
+    "GITHUB_TOKEN",
+    "HF_TOKEN",
+)
+_MULTI_SECRET_ENV = frozenset({
+    "GROK_API_KEYS",
+    "TAVILY_API_KEY",
+    "TAVILY_API_KEYS",
+    "FIRECRAWL_API_KEYS",
+    "EXA_API_KEYS",
+    "TINYFISH_API_KEYS",
+})
+_SENSITIVE_HEADER_MARKERS = ("auth", "key", "token", "secret", "password", "cookie")
 _SECRET_PATTERNS = (
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{6,}"), r"\1***"),
     # Authorization values without "Bearer" (Basic credentials, bare keys in echoed JSON headers).
@@ -51,6 +73,26 @@ _SECRET_PATTERNS = (
     (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"), r"\1***@"),
     (re.compile(r"\b(?:tvly|fc|sk|xai)-[A-Za-z0-9_-]{6,}"), "***"),
 )
+
+
+def _redact_extra_header_secrets(out: str) -> str:
+    raw = (os.getenv("GROK_EXTRA_HEADERS") or "").strip()
+    if not raw:
+        return out
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return out
+    if not isinstance(parsed, dict):
+        return out
+    for k, v in parsed.items():
+        if not isinstance(k, str) or not isinstance(v, (str, int, float)):
+            continue
+        if any(marker in k.lower() for marker in _SENSITIVE_HEADER_MARKERS):
+            val = str(v).strip()
+            if len(val) >= 6:
+                out = out.replace(val, "***")
+    return out
 
 
 def redact(text, limit: int = 300) -> str:
@@ -69,6 +111,7 @@ def redact(text, limit: int = 300) -> str:
             value = candidate.strip()
             if len(value) >= 6:
                 out = out.replace(value, "***")
+    out = _redact_extra_header_secrets(out)
     for pattern, replacement in _SECRET_PATTERNS:
         out = pattern.sub(replacement, out)
     out = " ".join(out.split())
@@ -283,24 +326,64 @@ def classify_exception(provider: str, exc: BaseException) -> ProviderError:
                 text + " (check HTTP(S)_PROXY / NO_PROXY; a bracketed IPv6 entry such as [::1] in NO_PROXY breaks httpx)",
             )
         return ProviderError(provider, "config", text)
-    if isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError)):
+    if isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError, httpx.DecodingError)):
         return ProviderError(provider, "network", describe_transport_error(exc))
     if isinstance(exc, json.JSONDecodeError):
         return ProviderError(provider, "parse_error", f"invalid JSON: {exc}")
     return ProviderError(provider, "unknown", f"{type(exc).__name__}: {exc}")
 
 
-async def retry_tavily_keys(keys: list[str], next_key_fn, request_fn):
-    """Run a Tavily async request across configured keys, failing over on auth/quota/rate_limit."""
+async def retry_provider_keys(
+    provider: str,
+    keys: list[str],
+    next_key_fn,
+    request_fn,
+    *,
+    pool=None,
+    cooldown_s: float = 1800.0,
+):
+    """Run an async request across configured provider keys, failing over on auth/quota/rate_limit."""
+    tried: set[str] = set()
     for attempt in range(len(keys)):
-        api_key = next_key_fn()
         try:
-            return await request_fn(api_key)
+            api_key = next_key_fn(exclude=tried)
+        except TypeError:
+            api_key = next_key_fn()
+        if not api_key:
+            break
+        tried.add(api_key)
+        try:
+            result = await request_fn(api_key)
         except Exception as exc:
-            err = classify_exception("tavily", exc)
-            if attempt + 1 < len(keys) and err.category in ("auth", "quota", "rate_limit"):
-                continue
+            err = classify_exception(provider, exc)
+            if err.category in ("auth", "quota", "rate_limit"):
+                if pool is not None:
+                    pool.mark_failure(api_key, cooldown_s=cooldown_s, reason=err.summary())
+                if attempt + 1 < len(keys):
+                    continue
             raise
+        if pool is not None:
+            pool.mark_success(api_key)
+        return result
+
+
+async def retry_tavily_keys(
+    keys: list[str],
+    next_key_fn,
+    request_fn,
+    *,
+    pool=None,
+    cooldown_s: float = 1800.0,
+):
+    """Run a Tavily async request across configured keys, failing over on auth/quota/rate_limit."""
+    return await retry_provider_keys(
+        "tavily",
+        keys,
+        next_key_fn,
+        request_fn,
+        pool=pool,
+        cooldown_s=cooldown_s,
+    )
 
 
 _BRACKETED_V6 = re.compile(r"^\[([0-9A-Fa-f:.]+(?:%[\w.-]+)?)\](?::\d+)?$")

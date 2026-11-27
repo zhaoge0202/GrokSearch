@@ -15,6 +15,7 @@ from tenacity.stop import stop_base
 from tenacity.wait import wait_base
 from .base import BaseSearchProvider
 from ..errors import classify_exception, describe_transport_error, redact, summarize_error_body
+from ..http_pool import acquire_client
 from ..models import routing_base
 from ..utils import build_search_prompt
 from ..logger import log_info, logger
@@ -342,9 +343,10 @@ def _http_error(status: int, body: str, headers) -> GrokUpstreamError:
             message, error_type="rate_limit", retryable=retry_after is not None, retry_after=retry_after,
             status=503, exhausted=True, retry_class=_cooldown_class(True, retry_after),
         )
+    extra_retryable = config.retry_extra_status_codes
     if status in _TIMEOUT_STATUS_HINTS:
         return GrokUpstreamError(
-            message + _TIMEOUT_STATUS_HINTS[status], error_type="timeout", retryable=False,
+            message + _TIMEOUT_STATUS_HINTS[status], error_type="timeout", retryable=status in extra_retryable,
             retry_after=retry_after, status=status,
         )
     if status in _EDGE_RETRY_ONCE:
@@ -353,7 +355,7 @@ def _http_error(status: int, body: str, headers) -> GrokUpstreamError:
             status=status, retry_class="edge",
         )
     return GrokUpstreamError(
-        message, error_type=f"http_{status}", retryable=status in RETRYABLE_STATUS_CODES,
+        message, error_type=f"http_{status}", retryable=status in (RETRYABLE_STATUS_CODES | extra_retryable),
         retry_after=retry_after, status=status,
     )
 
@@ -366,6 +368,13 @@ def _transport_error(exc: Exception, read_timeout: Optional[float]) -> GrokUpstr
         return GrokUpstreamError(
             f"upstream sent no data{waited} (ReadTimeout, GROK_READ_TIMEOUT_S)",
             error_type="timeout", retryable=True, retry_class="read_timeout",
+        )
+    if isinstance(exc, httpx.DecodingError):
+        return GrokUpstreamError(
+            describe_transport_error(exc),
+            error_type="network",
+            retryable=True,
+            retry_class="decoding",
         )
     if isinstance(exc, httpx.TimeoutException):
         return GrokUpstreamError(describe_transport_error(exc), error_type="timeout", retryable=True)
@@ -397,10 +406,10 @@ def _is_retryable_exception(exc) -> bool:
         return False
     if isinstance(exc, GrokUpstreamError):
         return exc.retryable
-    if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.ConnectError, httpx.RemoteProtocolError)):
+    if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.ConnectError, httpx.RemoteProtocolError, httpx.DecodingError)):
         return True
     if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code in RETRYABLE_STATUS_CODES
+        return exc.response.status_code in (RETRYABLE_STATUS_CODES | config.retry_extra_status_codes)
     return False
 
 
@@ -671,6 +680,75 @@ def _is_responses_endpoint_unsupported(exc: GrokUpstreamError) -> bool:
     return False
 
 
+def _normalize_filter_list(values, *, strip_at: bool = False) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in values or ():
+        if not isinstance(item, str):
+            continue
+        cleaned = _scrub_surrogates(item).strip()
+        if strip_at:
+            cleaned = cleaned.lstrip("@").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
+def _build_search_tools(
+    *,
+    x_handles: list[str],
+    exclude_x_handles: list[str],
+    from_date: str,
+    to_date: str,
+    allowed_domains: list[str],
+    excluded_domains: list[str],
+    x_only: bool,
+) -> tuple[list[dict], list[str]]:
+    """Build Responses/Chat search tools and prompt hints.
+
+    Passing x_handles or exclude_x_handles without explicit web domain filters disables web_search so
+    unrelated web pages do not drown out posts from the requested X handles.
+    """
+    hints: list[str] = []
+    if allowed_domains:
+        hints.append("Allowed domains: " + ", ".join(allowed_domains))
+    elif excluded_domains:
+        hints.append("Excluded domains: " + ", ".join(excluded_domains))
+    if x_handles:
+        hints.append("Focus X/Twitter search exclusively on handles: " + ", ".join(f"@{h}" for h in x_handles))
+    elif exclude_x_handles:
+        hints.append("Exclude X/Twitter handles: " + ", ".join(f"@{h}" for h in exclude_x_handles))
+    if from_date or to_date:
+        hints.append(f"Date range filter: from={from_date or 'open'} to={to_date or 'open'}")
+
+    has_filters = any((x_handles, exclude_x_handles, from_date, to_date, allowed_domains, excluded_domains))
+    if not x_only and not has_filters and not config.web_search_tool_enabled:
+        return [], hints
+
+    x_focus_only = x_only or (bool(x_handles or exclude_x_handles) and not allowed_domains and not excluded_domains)
+    tools: list[dict] = []
+    if not x_focus_only:
+        web_tool: dict = {"type": "web_search"}
+        if allowed_domains:
+            web_tool["filters"] = {"allowed_domains": allowed_domains}
+        elif excluded_domains:
+            web_tool["filters"] = {"excluded_domains": excluded_domains}
+        tools.append(web_tool)
+
+    x_tool: dict = {"type": "x_search"}
+    if x_handles:
+        x_tool["allowed_x_handles"] = x_handles
+    elif exclude_x_handles:
+        x_tool["excluded_x_handles"] = exclude_x_handles
+    if from_date:
+        x_tool["from_date"] = from_date
+    if to_date:
+        x_tool["to_date"] = to_date
+    tools.append(x_tool)
+    return tools, hints
+
+
 class GrokSearchProvider(BaseSearchProvider):
     def __init__(self, api_url: str, api_key: str, model: str = DEFAULT_MODEL, api_mode: Optional[str] = None):
         # "https://host/v1/" must not become "https://host/v1//chat/completions" (404 on CPA).
@@ -690,12 +768,17 @@ class GrokSearchProvider(BaseSearchProvider):
     def _build_search_payload(self, api_mode: str, messages: list[dict], tools: list[dict]) -> dict:
         if api_mode == "responses":
             # The same conversation as Responses API input; store=False keeps it off the upstream's storage.
-            payload = {"model": self.model, "input": messages, "stream": True, "tools": tools, "store": False}
+            payload = {"model": self.model, "input": messages, "stream": True, "store": False}
+            if tools:
+                payload["tools"] = tools
             effort = config.reasoning_effort
             if effort:
                 payload["reasoning"] = {"effort": effort}
             return payload
-        return {"model": self.model, "messages": messages, "stream": True, "tools": tools}
+        payload = {"model": self.model, "messages": messages, "stream": True}
+        if tools:
+            payload["tools"] = [{"type": t["type"]} for t in tools if isinstance(t, dict) and t.get("type")]
+        return payload
 
     async def search(self, query: str, platform: str = "", min_results: int = 3, max_results: int = 10, ctx=None, instructions: str = "") -> str:
         """Keep the text-only provider API for existing callers."""
@@ -710,20 +793,50 @@ class GrokSearchProvider(BaseSearchProvider):
         max_results: int = 10,
         ctx=None,
         instructions: str = "",
+        *,
+        x_handles: list[str] | None = None,
+        exclude_x_handles: list[str] | None = None,
+        from_date: str = "",
+        to_date: str = "",
+        allowed_domains: list[str] | None = None,
+        excluded_domains: list[str] | None = None,
+        x_only: bool = False,
     ) -> GrokResponse:
         headers = {
+            **config.extra_headers,
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
         query = _scrub_surrogates(query or "")
         platform = _scrub_surrogates(platform or "").strip()
         instructions = _scrub_surrogates(instructions or "")
+        norm_x_handles = _normalize_filter_list(x_handles, strip_at=True)
+        norm_excl_x = _normalize_filter_list(exclude_x_handles, strip_at=True)
+        norm_allow_domains = _normalize_filter_list(allowed_domains)
+        norm_excl_domains = _normalize_filter_list(excluded_domains)
+        clean_from = _scrub_surrogates(from_date or "").strip()
+        clean_to = _scrub_surrogates(to_date or "").strip()
+
+        tools, filter_hints = _build_search_tools(
+            x_handles=norm_x_handles,
+            exclude_x_handles=norm_excl_x,
+            from_date=clean_from,
+            to_date=clean_to,
+            allowed_domains=norm_allow_domains,
+            excluded_domains=norm_excl_domains,
+            x_only=x_only,
+        )
+
         platform_prompt = ""
         if platform:
             platform_prompt = "\n\nYou should search the web for the information you need, and focus on these platform: " + platform + "\n"
+        elif x_only:
+            platform_prompt = "\n\nSearch X (Twitter) posts and discussions for the information requested.\n"
 
         time_context = get_local_time_info() + "\n"
         user_content = time_context + query + platform_prompt
+        if filter_hints:
+            user_content += "\n\n[Search Filters]\n" + "\n".join(filter_hints) + "\n"
         if instructions and instructions.strip():
             user_content += "\n\n[Additional instructions from the caller]\n" + instructions.strip() + "\n"
         # The whole message, not only the caller's parts: nothing in it may break the UTF-8 request body.
@@ -733,7 +846,6 @@ class GrokSearchProvider(BaseSearchProvider):
             {"role": "system", "content": build_search_prompt(config.search_style)},
             {"role": "user", "content": user_content},
         ]
-        tools = [{"type": "web_search"}, {"type": "x_search"}]
 
         await log_info(ctx, f"platform_prompt: { query + platform_prompt}", config.debug_enabled)
 
@@ -762,6 +874,7 @@ class GrokSearchProvider(BaseSearchProvider):
     async def _parse_streaming_result(self, response, ctx=None, api_mode: Optional[str] = None) -> GrokResponse:
         mode = api_mode if api_mode in _API_PATHS else self.api_mode
         result = GrokResponse()
+        reasoning_parts: list[str] = []
         full_body_buffer = []
         saw_sse = False
         event_type = ""
@@ -792,6 +905,9 @@ class GrokSearchProvider(BaseSearchProvider):
             content = message.get("content")
             if isinstance(content, str):
                 result.content += content
+            reasoning = message.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning:
+                reasoning_parts.append(reasoning)
             # Citations often arrive in chunks with no content at all.
             annotations = message.get("annotations")
             if isinstance(annotations, list):
@@ -982,6 +1098,8 @@ class GrokSearchProvider(BaseSearchProvider):
                 pass
         if mode == "responses":
             assemble_responses()
+        if not result.content.strip() and not result.incomplete and reasoning_parts:
+            result.content = "".join(reasoning_parts)
 
         await log_info(ctx, f"content: {result.content}", config.debug_enabled)
 
@@ -991,7 +1109,16 @@ class GrokSearchProvider(BaseSearchProvider):
         result = await self._execute_stream_result_with_retry(headers, payload, ctx, api_mode=api_mode)
         return result.content
 
-    async def _request_once(self, client, headers: dict, payload: dict, ctx, key, api_mode: Optional[str] = None) -> GrokResponse:
+    async def _request_once(
+        self,
+        client,
+        headers: dict,
+        payload: dict,
+        ctx,
+        key,
+        api_mode: Optional[str] = None,
+        read_timeout: Optional[float] = None,
+    ) -> GrokResponse:
         mode = api_mode if api_mode in _API_PATHS else self.api_mode
         try:
             async with client.stream(
@@ -1010,7 +1137,8 @@ class GrokSearchProvider(BaseSearchProvider):
                 breaker.record_failure(key, retry_after=e.retry_after, exhausted=e.exhausted, reason=redact(str(e), 120))
             raise
         except httpx.HTTPError as e:
-            raise _transport_error(e, getattr(getattr(client, "timeout", None), "read", None)) from e
+            timeout_read = read_timeout if read_timeout is not None else getattr(getattr(client, "timeout", None), "read", None)
+            raise _transport_error(e, timeout_read) from e
         if not result.content and not result.annotations:
             if result.incomplete:
                 # The upstream itself stopped before the first token (output cap spent on reasoning, or the
@@ -1069,11 +1197,17 @@ class GrokSearchProvider(BaseSearchProvider):
             )
 
         async def run() -> GrokResponse:
+            downgrade_encoding = False
             async with get_semaphore():
                 if call.probe is None:
                     # Queued calls check again: the breaker may have opened while they waited for a slot.
                     call.probe = breaker.check(key)
-                async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, verify=config.ssl_verify_enabled) as client:
+                async with acquire_client(
+                    httpx.AsyncClient,
+                    timeout=timeout,
+                    follow_redirects=True,
+                    verify=config.ssl_verify_enabled,
+                ) as client:
                     async for attempt in AsyncRetrying(
                         stop=stop,
                         wait=_WaitWithRetryAfter(config.retry_multiplier, config.retry_max_wait),
@@ -1083,9 +1217,25 @@ class GrokSearchProvider(BaseSearchProvider):
                     ):
                         with attempt:
                             call.attempts += 1
+                            attempt_headers = headers
+                            if downgrade_encoding:
+                                attempt_headers = {k: v for k, v in headers.items() if k.lower() != "accept-encoding"}
+                                attempt_headers["Accept-Encoding"] = "identity"
                             try:
-                                result = await self._request_once(client, headers, payload, ctx, key, api_mode=mode)
+                                result = await self._request_once(
+                                    client,
+                                    attempt_headers,
+                                    payload,
+                                    ctx,
+                                    key,
+                                    api_mode=mode,
+                                    read_timeout=call.read_timeout_s,
+                                )
                             except Exception as e:
+                                if (
+                                    isinstance(e, GrokUpstreamError) and e.retry_class == "decoding"
+                                ) or isinstance(getattr(e, "__cause__", None), httpx.DecodingError):
+                                    downgrade_encoding = True
                                 call.note_failure(e)
                                 raise
                             breaker.record_success(key)

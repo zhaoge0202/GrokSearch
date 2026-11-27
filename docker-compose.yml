@@ -1,0 +1,37 @@
+services:
+  grok-search:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: grok-search-mcp
+    restart: unless-stopped
+    ports:
+      - "${MCP_PORT:-8000}:8000"
+    environment:
+      MCP_TRANSPORT: ${MCP_TRANSPORT:-streamable-http}
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: ${MCP_PORT:-8000}
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?MCP_AUTH_TOKEN must be set for remote deployment}
+      GROK_API_URL: ${GROK_API_URL:-}
+      GROK_API_KEY: ${GROK_API_KEY:-}
+      GROK_API_KEYS: ${GROK_API_KEYS:-}
+      GROK_MODEL: ${GROK_MODEL:-}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      TAVILY_API_KEYS: ${TAVILY_API_KEYS:-}
+      FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY:-}
+      FIRECRAWL_API_KEYS: ${FIRECRAWL_API_KEYS:-}
+      EXA_API_KEY: ${EXA_API_KEY:-}
+      TINYFISH_API_KEY: ${TINYFISH_API_KEY:-}
+      SEARXNG_BASE_URL: ${SEARXNG_BASE_URL:-}
+      GROK_ENABLE_ADMIN_TOOLS: ${GROK_ENABLE_ADMIN_TOOLS:-false}
+      GROK_MCP_DISABLED_TOOL_GROUPS: ${GROK_MCP_DISABLED_TOOL_GROUPS:-}
+    volumes:
+      - grok_search_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  grok_search_data:

@@ -37,12 +37,21 @@ _THINK_TAG_PATTERN = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re
 # A line that is nothing but a link: a bare URL, "[title](url)" or a "[[n]](url)" marker, optionally
 # bulleted or numbered (trailing punctuation is stripped before matching).
 _PURE_LINK_LINE = re.compile(
-    r"(?:(?:[-*+•]|\d{1,3}[.)]|\[\d{1,3}\]:?)[ \t]+)?"
+    r"(?:(?:[-*+•]|\d{1,3}[.)]|\[\d{1,3}\]:?|\[\^[^\]\s]{1,32}\]:)[ \t]+)?"
     r"(?:\*\*|__)?"
     r"(?:<?https?://" + URL_BODY + r">?"
     r"|\[[^\[\]\n]{1,500}\]\(https?://" + URL_BODY + r"\)"
     r"|\[\[[^\[\]\s]{1,16}\]\]\(https?://" + URL_BODY + r"\))"
     r"(?:\*\*|__)?"
+)
+_FOOTNOTE_DEF_LINE = re.compile(r"^\[\^[^\]\s]{1,32}\]:[ \t]*(.+)$")
+_REFUSAL_BREAK = re.compile(r"\n(?:[ \t]*\n|---+[ \t]*\n)")
+_REFUSAL_EN = re.compile(
+    r"^(?:I apologize|I['’]m sorry|I am sorry|As an AI(?: language model| assistant)?|I cannot fulfill|Sorry,?[ \t]+I[ \t]+(?:cannot|can't))\b[^\n]{0,500}$",
+    re.IGNORECASE,
+)
+_REFUSAL_ZH = re.compile(
+    r"^(?:抱歉[，,]?[ \t]*(?:我无法|不能|作为)|很抱歉[，,]?[ \t]*(?:我无法|不能)|作为(?:一个)?(?:人工智能|AI(?:助手|语言模型)?)|根据相关(?:法律法规|政策|规定))[^\n]{0,400}$"
 )
 _LIST_BULLET = re.compile(r"(?:[-*+•]|\d{1,3}[.)])[ \t]*")
 _FENCE = re.compile(r"[ \t]{0,3}(`{3,}|~{3,})")
@@ -236,29 +245,59 @@ def consulted_identities(annotations: list[dict]) -> set[str]:
     return {key for key, consulted in empty_only.items() if consulted}
 
 
-def sanitize_answer_text(text: str) -> str:
-    """Remove <think>...</think> reasoning blocks while collapsing extra blank lines."""
-    raw = (text or "").strip()
-    if not raw:
+def _strip_refusal_prefix(text: str) -> str:
+    """Drop a canned leading apology/policy disclaimer when a substantive answer follows."""
+    stripped = text.lstrip()
+    sep = _REFUSAL_BREAK.search(stripped, 0, min(len(stripped), 800))
+    if not sep:
+        return text
+    head = stripped[: sep.start()].strip()
+    rest = stripped[sep.end() :].lstrip()
+    if not head or len(head) > 600 or len(rest) < 12:
+        return text
+    if "http://" in head or "https://" in head or "\n" in head:
+        return text
+    if _REFUSAL_EN.match(head) or _REFUSAL_ZH.match(head):
+        return rest
+    return text
+
+
+def sanitize_answer_text(text: str, *, strip_refusals: bool = True) -> str:
+    """Remove <think>...</think> reasoning blocks (and optional leading policy disclaimers).
+
+    Untouched text without any removed block is returned verbatim so character offsets remain exact.
+    """
+    raw = text or ""
+    if not raw.strip():
         return ""
-    cleaned = _THINK_TAG_PATTERN.sub("", raw)
-    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    cleaned, removed_think = _THINK_TAG_PATTERN.subn("", raw)
+    if removed_think:
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if strip_refusals and cleaned:
+        cleaned = _strip_refusal_prefix(cleaned)
+    return cleaned
 
 
 def split_answer_and_sources(text: str) -> tuple[str, list[dict]]:
     """Return (answer, sources) for a model-written source list at the end of the answer.
 
     Sources are harvested from a trailing sources(...) call, a "Sources"/"来源" heading, a closing
-    <details> block or a trailing run of link lines. Answer text is only removed when the block is
-    unambiguously nothing but sources -- a structured sources(...) payload, or a sources heading / details
-    block followed only by link lines up to the end -- and something is left after removing it.
-    Otherwise the answer is returned unchanged and the URLs are only harvested.
+    <details> block, a trailing run of link lines or Markdown footnote definitions. Answer text is only
+    removed when the block is unambiguously nothing but sources -- a structured sources(...) payload,
+    or a sources heading / details block / trailing footnote block of pure link lines up to the end --
+    and something is left after removing it.
     """
     raw = (text or "").strip()
     if not raw:
         return "", []
 
-    for splitter in (_split_function_call_sources, _split_heading_sources, _split_details_block_sources, _split_tail_link_block):
+    for splitter in (
+        _split_function_call_sources,
+        _split_heading_sources,
+        _split_details_block_sources,
+        _split_tail_link_block,
+        _split_footnote_sources,
+    ):
         split = splitter(raw)
         if split:
             answer, sources = split
@@ -430,6 +469,46 @@ def _split_tail_link_block(text: str) -> tuple[str, list[dict]] | None:
     sources = _extract_sources_from_text("\n".join(lines[idx + 1 : tail_end + 1]))
     if not sources:
         return None
+    return text, sources
+
+
+def _split_footnote_sources(text: str) -> tuple[str, list[dict]] | None:
+    """Harvest Markdown footnote definitions (e.g. '[^1]: https://...'); trim trailing pure-URL definitions."""
+    masked = _mask_code(text)
+    raw_lines = text.splitlines()
+    masked_lines = masked.splitlines()
+    bodies: list[str] = []
+    fn_indices: set[int] = set()
+    for idx, mline in enumerate(masked_lines):
+        stripped = mline.strip()
+        m = _FOOTNOTE_DEF_LINE.match(stripped)
+        if m and ("http://" in m.group(1) or "https://" in m.group(1)):
+            bodies.append(raw_lines[idx].strip())
+            fn_indices.add(idx)
+    if not bodies:
+        return None
+    sources = _extract_sources_from_text("\n".join(bodies))
+    if not sources:
+        return None
+    tail = len(raw_lines) - 1
+    while tail >= 0 and not raw_lines[tail].strip():
+        tail -= 1
+    pure_tail = 0
+    cursor = tail
+    while cursor >= 0:
+        line = raw_lines[cursor].strip()
+        if not line:
+            cursor -= 1
+            continue
+        if cursor in fn_indices and _is_pure_link_line(line):
+            pure_tail += 1
+            cursor -= 1
+            continue
+        break
+    if pure_tail == len(fn_indices) and cursor >= 0:
+        head = "\n".join(raw_lines[: cursor + 1]).rstrip()
+        if head:
+            return head, sources
     return text, sources
 
 

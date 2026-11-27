@@ -13,6 +13,10 @@ from pydantic import Field
 # 尝试使用绝对导入（支持 mcp run）
 try:
     from grok_search.providers.grok import GrokResponse, GrokSearchProvider, GrokUpstreamError
+    from grok_search.providers.external import exa_search, firecrawl_screenshot, format_searxng_markdown, searxng_search, tinyfish_search
+    from grok_search.providers.grok_cli import cli_search_with_sources, is_cli_available
+    from grok_search.deep_research import DeepResearchEngine
+    from grok_search.transport import run_http_server
     from grok_search.logger import log_info, log_error, logger
     from grok_search.config import config, mask_url
     from grok_search.sources import SourcesCache, consulted_identities, document_identity, merge_sources, new_session_id, sanitize_answer_text, sources_from_annotations, sources_from_text, split_answer_and_sources, url_identity as _url_identity
@@ -21,11 +25,16 @@ try:
     from grok_search.verify import compact_verification, verify_answer
     from grok_search.fetching import fetch_page, url_problem
     from grok_search.citations import normalize_citations
-    from grok_search.errors import ProviderError, classify_exception, redact, retry_tavily_keys, sanitize_no_proxy_env, summarize_error_body
+    from grok_search.errors import ProviderError, classify_exception, redact, retry_provider_keys, retry_tavily_keys, sanitize_no_proxy_env, summarize_error_body
+    from grok_search.http_pool import acquire_client, aclose_loop_clients
     from grok_search.models import ModelListCache, base_is_listed, check_model, model_kind, model_name_problem, non_chat_kind, remember_capabilities, routing_base, suggest_models
     from grok_search.platforms import resolve_platform
 except ImportError:
     from .providers.grok import GrokResponse, GrokSearchProvider, GrokUpstreamError
+    from .providers.external import exa_search, firecrawl_screenshot, format_searxng_markdown, searxng_search, tinyfish_search
+    from .providers.grok_cli import cli_search_with_sources, is_cli_available
+    from .deep_research import DeepResearchEngine
+    from .transport import run_http_server
     from .logger import log_info, log_error, logger
     from .config import config, mask_url
     from .sources import SourcesCache, consulted_identities, document_identity, merge_sources, new_session_id, sanitize_answer_text, sources_from_annotations, sources_from_text, split_answer_and_sources, url_identity as _url_identity
@@ -34,11 +43,13 @@ except ImportError:
     from .verify import compact_verification, verify_answer
     from .fetching import fetch_page, url_problem
     from .citations import normalize_citations
-    from .errors import ProviderError, classify_exception, redact, retry_tavily_keys, sanitize_no_proxy_env, summarize_error_body
+    from .errors import ProviderError, classify_exception, redact, retry_provider_keys, retry_tavily_keys, sanitize_no_proxy_env, summarize_error_body
+    from .http_pool import acquire_client, aclose_loop_clients
     from .models import ModelListCache, base_is_listed, check_model, model_kind, model_name_problem, non_chat_kind, remember_capabilities, routing_base, suggest_models
     from .platforms import resolve_platform
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import math
 import os
@@ -59,7 +70,22 @@ def _package_version() -> str:
         return "1.13.1"
 
 
-mcp = FastMCP("grok-search", version=_package_version())
+@asynccontextmanager
+async def _server_lifespan(_app):
+    try:
+        yield {}
+    finally:
+        await aclose_loop_clients()
+
+
+mcp = FastMCP("grok-search", version=_package_version(), lifespan=_server_lifespan)
+
+
+@mcp.custom_route("/health", methods=["GET"])
+async def _health_route(_request):
+    from starlette.responses import JSONResponse
+    return JSONResponse({"status": "ok", "version": _package_version(), "transport": config.mcp_transport})
+
 
 # Claude Code runs MCP tools concurrently only when they declare readOnlyHint;
 # every tool that does not mutate anything is annotated so a parallel fan-out
@@ -71,7 +97,20 @@ _READ_ONLY_LOCAL = {"readOnlyHint": True, "idempotentHint": True, "openWorldHint
 # tools and merge tools of the same name (AstrBot replaces its own web_search with this server's, or the other
 # way round: https://github.com/AstrBotDevs/AstrBot/issues/5689). The descriptions then say so.
 _TOOL_PREFIX = config.tool_prefix
-_TOOL_NAMES = ("web_search", "get_sources", "web_fetch", "web_map", "get_config_info", "switch_model", "toggle_builtin_tools")
+_TOOL_NAMES = (
+    "web_search",
+    "x_search",
+    "get_sources",
+    "web_fetch",
+    "web_map",
+    "web_screenshot",
+    "get_config_info",
+    "switch_model",
+    "toggle_builtin_tools",
+    "deep_research_start",
+    "deep_research_status",
+    "deep_research_cancel",
+)
 
 
 def _tool_name(name: str) -> str:
@@ -88,7 +127,15 @@ def _tool_description(text: str) -> str:
 
 _SOURCES_CACHE = SourcesCache(max_size=256)
 _MODEL_CACHE = ModelListCache()
+_RESEARCH_ENGINE: DeepResearchEngine | None = None
 _SANITIZED_ENV: list[str] = []
+
+
+def _get_research_engine() -> DeepResearchEngine:
+    global _RESEARCH_ENGINE
+    if _RESEARCH_ENGINE is None:
+        _RESEARCH_ENGINE = DeepResearchEngine()
+    return _RESEARCH_ENGINE
 
 # extra_sources: cap per call, candidates asked beyond each engine's share to absorb
 # duplicates, and the per-request ceiling of the search APIs.
@@ -133,35 +180,42 @@ def _engine_items(engine: str, results: list[dict] | None) -> list[dict]:
     return items
 
 
-_EXTRA_PROVIDERS = ("tavily", "firecrawl")
+_EXTRA_PROVIDERS = ("tavily", "firecrawl", "exa", "tinyfish", "searxng")
 
 
 def _extra_engines() -> list[str]:
-    """Engines usable for extra_sources, in allocation order (Tavily takes the odd share)."""
-    engines = []
-    if config.tavily_active:
-        engines.append("tavily")
-    if config.firecrawl_active:
-        engines.append("firecrawl")
-    return engines
+    """Engines usable for extra_sources, in configured order."""
+    active_map = {
+        "tavily": config.tavily_active,
+        "firecrawl": config.firecrawl_active,
+        "exa": config.exa_active,
+        "tinyfish": config.tinyfish_active,
+        "searxng": config.searxng_active,
+    }
+    return [name for name in config.search_source_providers if active_map.get(name)]
 
 
 def _split_shares(total: int, engines: list[str]) -> dict[str, int]:
     if total <= 0 or not engines:
         return {}
-    if len(engines) == 1:
-        return {engines[0]: total}
-    first = (total + 1) // 2
-    return {engines[0]: first, engines[1]: total - first}
+    n = len(engines)
+    base, rem = divmod(total, n)
+    return {engine: base + (1 if idx < rem else 0) for idx, engine in enumerate(engines)}
 
 
 async def _run_engine(engine: str, query: str, limit: int, include_domains: list[str] | None = None) -> list[dict]:
-    # include_domains is passed only when a platform is applied, so engine stand-ins keep (query, limit).
+    # include_domains is passed only when a platform/domain scope is applied, so engine stand-ins keep (query, limit).
     kwargs = {"include_domains": include_domains} if include_domains else {}
     if engine == "tavily":
         results = await _call_tavily_search(query, limit, **kwargs)
-    else:
+    elif engine == "firecrawl":
         results = await _call_firecrawl_search(query, limit, **kwargs)
+    elif engine == "exa":
+        results = await exa_search(query, limit, **kwargs)
+    elif engine == "tinyfish":
+        results = await tinyfish_search(query, limit, **kwargs)
+    else:
+        results = await searxng_search(query, limit, **kwargs)
     return _engine_items(engine, results)
 
 
@@ -186,12 +240,12 @@ class _ExtraSources:
        ("discord.py", "Node.js", "ASP.NET", "Socket.IO"). extra_sources_report["platform"] says which was applied.
     """
 
-    def __init__(self, query: str, wanted: int, platform: str = ""):
+    def __init__(self, query: str, wanted: int, platform: str = "", domains: list[str] | None = None):
         self.query = query
         self.wanted = wanted
         self.scope = resolve_platform(platform) if platform else None
         self.engine_query = self.scope.engine_query(query) if self.scope else query
-        self.domains = list(self.scope.domains) if self.scope else []
+        self.domains = list(self.scope.domains) if self.scope else list(domains or [])
         self.engines = _extra_engines()
         self.shares = _split_shares(wanted, self.engines)
         self.items: dict[str, list[dict]] = {engine: [] for engine in self.engines}
@@ -492,14 +546,63 @@ def _early_failure(session_id: str, detail: str, error: str, error_type: str) ->
     meta={"version": "2.5.0", "author": "guda.studio"},
 )
 async def web_search(
-    query: Annotated[str, "Clear, self-contained natural-language search query."],
+    query: Annotated[str, "Clear, self-contained natural-language search query (or JSON array of 2-5 sub-queries)."],
     platform: Annotated[str, "Target platform to focus on (e.g., 'Twitter', 'GitHub', 'Reddit'; several may be comma-separated, e.g. 'GitHub, Reddit'). Grok is asked to focus on it. extra_sources are restricted to the platform's domains when the name is known (GitHub, Reddit, X/Twitter, Stack Overflow, Hacker News, YouTube, arXiv, Wikipedia, 知乎, Bilibili, 微博, CSDN, 掘金, V2EX, Hugging Face, PyPI, npm, GitLab, Medium, 小红书, 豆瓣, 微信公众号 and others) or is a hostname such as 'docs.python.org' (written in lower case; names such as 'discord.py' or 'ASP.NET' count as text); otherwise the platform text is added to the extra-source query. Leave empty for general web search."] = "",
     model: Annotated[str, "Optional model ID for this request only. This value is used ONLY when user explicitly provided. A thinking suffix such as 'grok-4(high)' or 'grok-4(8192)' is accepted: the base name is checked against /models and the full name is sent. Non-chat models (TTS/voice/audio, image/video generation, embedding, moderation, realtime, rerank) are rejected locally as invalid_model."] = "",
-    extra_sources: Annotated[int, Field(description="Number of additional results from the independent engines (Tavily/Firecrawl), 0-20, appended as an 'Extra sources' section and counted in extra_sources_count, not in sources_count. With both engines active the share is split (Tavily ceil(n/2), Firecrawl floor(n/2)); URLs Grok already cited are skipped and a failed engine is backfilled by the other. With a known platform the engines search only its domains (Tavily include_domains, Firecrawl site:) and off-platform hits are dropped, so fewer than n may be returned; see extra_sources_report.platform. Default 0.", ge=0, le=_EXTRA_SOURCES_MAX)] = 0,
+    extra_sources: Annotated[int, Field(description="Number of additional results from the independent engines (Tavily/Firecrawl/Exa/TinyFish/SearXNG), 0-20, appended as an 'Extra sources' section and counted in extra_sources_count, not in sources_count. Default 0.", ge=0, le=_EXTRA_SOURCES_MAX)] = 0,
     instructions: Annotated[str, "Optional per-call instructions for the searcher, e.g. 'list at least 15 distinct sources' or 'return arXiv IDs with titles, no analogies'."] = "",
     verify: Annotated[bool, "Attach the verification layer: identifier existence, link reachability and title comparison (NOT whether sources support the claims). Default true; identifier lookups follow GROK_VERIFY_IDS and URL checks GROK_VERIFY_URLS (both off: no verification); GROK_VERIFY_DETAIL=full lists every checked item instead of only problems and counts (compact, the default)."] = True,
+    x_handles: Annotated[list[str] | None, "Optional list of X/Twitter handles (up to 20, e.g. ['elonmusk', 'xai']); focuses search strictly on X posts from these accounts."] = None,
+    exclude_x_handles: Annotated[list[str] | None, "Optional list of X/Twitter handles to exclude (up to 20); cannot be combined with x_handles."] = None,
+    from_date: Annotated[str, "Optional inclusive start date/timestamp filter (ISO8601, e.g. '2026-01-01')."] = "",
+    to_date: Annotated[str, "Optional inclusive end date/timestamp filter (ISO8601, e.g. '2026-11-27')."] = "",
+    allowed_domains: Annotated[list[str] | None, "Optional list of allowed web domains for native filtering and extra_sources."] = None,
+    excluded_domains: Annotated[list[str] | None, "Optional list of excluded web domains; cannot be combined with allowed_domains."] = None,
+) -> dict:
+    return await _execute_web_search(
+        query=query,
+        platform=platform,
+        model=model,
+        extra_sources=extra_sources,
+        instructions=instructions,
+        verify=verify,
+        x_handles=x_handles,
+        exclude_x_handles=exclude_x_handles,
+        from_date=from_date,
+        to_date=to_date,
+        allowed_domains=allowed_domains,
+        excluded_domains=excluded_domains,
+    )
+
+
+async def _execute_web_search(
+    query: str,
+    platform: str = "",
+    model: str = "",
+    extra_sources: int = 0,
+    instructions: str = "",
+    verify: bool = True,
+    *,
+    x_handles: list[str] | None = None,
+    exclude_x_handles: list[str] | None = None,
+    from_date: str = "",
+    to_date: str = "",
+    allowed_domains: list[str] | None = None,
+    excluded_domains: list[str] | None = None,
+    x_only: bool = False,
 ) -> dict:
     session_id = new_session_id()
+    # Validate conflicting filters early before calling upstream APIs.
+    if x_handles and exclude_x_handles:
+        await _SOURCES_CACHE.set(session_id, [])
+        return _early_failure(session_id, "x_handles 与 exclude_x_handles 不能同时使用", "conflicting x_handles filters", "bad_request")
+    if allowed_domains and excluded_domains:
+        await _SOURCES_CACHE.set(session_id, [])
+        return _early_failure(session_id, "allowed_domains 与 excluded_domains 不能同时使用", "conflicting domain filters", "bad_request")
+    if (x_handles and len(x_handles) > 20) or (exclude_x_handles and len(exclude_x_handles) > 20):
+        await _SOURCES_CACHE.set(session_id, [])
+        return _early_failure(session_id, "x_handles / exclude_x_handles 最多支持 20 个账号", "too many x_handles", "bad_request")
+
     # A blank query is refused before anything that can reach the network (check_model may GET /models,
     # Grok bills the system prompt and search tools even for an empty question, the engines bill per call).
     if _is_blank(query):
@@ -510,52 +613,194 @@ async def web_search(
             "empty query",
             "bad_request",
         )
+
+    # Support optional JSON-array batch queries (2..5 queries) for non-parallel MCP clients.
+    raw_stripped = query.strip()
+    if raw_stripped.startswith("[") and raw_stripped.endswith("]"):
+        try:
+            parsed_batch = json.loads(raw_stripped)
+        except ValueError:
+            parsed_batch = None
+        if isinstance(parsed_batch, list) and len(parsed_batch) >= 2 and all(isinstance(q, str) and not _is_blank(q) for q in parsed_batch):
+            if len(parsed_batch) > 5:
+                await _SOURCES_CACHE.set(session_id, [])
+                return _early_failure(session_id, "批量查询每次最多支持 5 条", "batch size > 5", "bad_request")
+            sub_results = await asyncio.gather(*(
+                _execute_web_search(
+                    sub_q, platform=platform, model=model, extra_sources=extra_sources,
+                    instructions=instructions, verify=verify, x_handles=x_handles,
+                    exclude_x_handles=exclude_x_handles, from_date=from_date, to_date=to_date,
+                    allowed_domains=allowed_domains, excluded_domains=excluded_domains, x_only=x_only,
+                )
+                for sub_q in parsed_batch
+            ))
+            merged_sections: list[str] = []
+            merged_sources: list[dict] = []
+            for sub_q, sub_res in zip(parsed_batch, sub_results):
+                merged_sections.append(f"### Query: {sub_q}\n\n{sub_res.get('content', '')}")
+                sub_entry = await _SOURCES_CACHE.get_entry(sub_res["session_id"])
+                if sub_entry:
+                    merged_sources = merge_sources(merged_sources, sub_entry[0])
+            await _SOURCES_CACHE.set(session_id, merged_sources)
+            return {
+                "session_id": session_id,
+                "content": "\n\n---\n\n".join(merged_sections),
+                "batch_count": len(parsed_batch),
+                "sources_count": len(merged_sources),
+                "total_sources_count": len(merged_sources),
+                "distinct_domains": _distinct_domains(merged_sources),
+                "extra_sources_count": 0,
+            }
+
     platform = "" if _is_blank(platform) else (platform or "").strip()
+    backend_pref = config.grok_backend
+    has_api_cfg = False
     try:
         api_url = config.grok_api_url
-        api_key = config.grok_api_key
-    except ValueError as e:
-        await _SOURCES_CACHE.set(session_id, [])
-        return _early_failure(session_id, f"配置错误: {str(e)}", str(e), "config")
+        keys = config.grok_api_keys
+        has_api_cfg = bool(api_url and keys)
+    except ValueError:
+        api_url, keys = "", []
+
+    use_backend = backend_pref
+    if backend_pref == "auto":
+        if has_api_cfg:
+            use_backend = "api"
+        elif config.searxng_active:
+            use_backend = "searxng"
+        elif config.grok_cli_enabled and is_cli_available():
+            use_backend = "cli"
+        else:
+            use_backend = "api"
 
     effective_model = config.grok_model
+    first_key = ""
     model_check = None
-    if model and model.strip():
-        model_check = await check_model(model, default_model=effective_model, api_url=api_url, api_key=api_key, cache=_MODEL_CACHE)
-        if not model_check.ok:
+    if use_backend == "api":
+        try:
+            api_url = config.grok_api_url
+            keys = config.grok_api_keys
+            if not keys:
+                config.grok_api_key  # raises the configured error message
+        except ValueError as e:
             await _SOURCES_CACHE.set(session_id, [])
-            detail = model_check.detail
-            if model_check.suggestions:
-                detail += "；相近的可用模型: " + ", ".join(model_check.suggestions)
-            result = _early_failure(session_id, f"无效模型: {model}（{detail}）", f"无效模型: {model}", "invalid_model")
-            result["model_check"] = model_check.to_dict()
-            return result
-        effective_model = model_check.model
+            return _early_failure(session_id, f"配置错误: {str(e)}", str(e), "config")
+        first_key = config.next_grok_api_key() or keys[0]
+        if model and model.strip():
+            model_check = await check_model(model, default_model=effective_model, api_url=api_url, api_key=first_key, cache=_MODEL_CACHE)
+            if not model_check.ok:
+                await _SOURCES_CACHE.set(session_id, [])
+                detail = model_check.detail
+                if model_check.suggestions:
+                    detail += "；相近的可用模型: " + ", ".join(model_check.suggestions)
+                result = _early_failure(session_id, f"无效模型: {model}（{detail}）", f"无效模型: {model}", "invalid_model")
+                result["model_check"] = model_check.to_dict()
+                return result
+            effective_model = model_check.model
 
-    grok_provider = GrokSearchProvider(api_url, api_key, effective_model)
     wanted_extra = max(0, min(int(extra_sources or 0), _EXTRA_SOURCES_MAX))
-    extra_job = _ExtraSources(query, wanted_extra, platform) if wanted_extra > 0 else None
+    extra_job = _ExtraSources(query, wanted_extra, platform, domains=allowed_domains) if wanted_extra > 0 else None
     grok_error: dict = {}
 
+    filter_kwargs: dict = {}
+    if x_handles:
+        filter_kwargs["x_handles"] = x_handles
+    if exclude_x_handles:
+        filter_kwargs["exclude_x_handles"] = exclude_x_handles
+    if from_date and from_date.strip():
+        filter_kwargs["from_date"] = from_date.strip()
+    if to_date and to_date.strip():
+        filter_kwargs["to_date"] = to_date.strip()
+    if allowed_domains:
+        filter_kwargs["allowed_domains"] = allowed_domains
+    if excluded_domains:
+        filter_kwargs["excluded_domains"] = excluded_domains
+    if x_only:
+        filter_kwargs["x_only"] = True
+
     async def _safe_grok() -> GrokResponse:
-        try:
-            kwargs = {"instructions": instructions} if instructions else {}
-            return await grok_provider.search_with_sources(query, platform, **kwargs)
-        except BreakerOpen as e:
-            grok_error.update(error=redact(str(e), 600), error_type="circuit_open", retry_after_s=round(e.retry_after_s, 1))
-        except GrokUpstreamError as e:
-            grok_error.update(error=redact(str(e), 600), error_type=e.error_type, exhausted=e.exhausted)
-            if e.retry_after is not None:
-                grok_error["retry_after_s"] = round(float(e.retry_after), 1)
-            if e.status is not None:
-                grok_error["status"] = e.status
-            # incomplete / finish_reason / usage of a stream that ended without an answer.
-            grok_error.update(e.result_fields)
-        except Exception as e:
-            # The provider classifies its own transport failures; this names whatever is left
-            # (for example an invalid proxy environment) instead of a bare class name.
-            classified = classify_exception("grok", e)
-            grok_error.update(error=redact(classified.detail or type(e).__name__, 600), error_type=classified.category)
+        nonlocal effective_model
+        if use_backend == "cli":
+            effective_model = "grok-cli"
+            try:
+                return await cli_search_with_sources(query, platform, instructions=instructions)
+            except GrokUpstreamError as e:
+                grok_error.update(error=redact(str(e), 600), error_type=e.error_type)
+            except Exception as e:
+                classified = classify_exception("grok", e)
+                grok_error.update(error=redact(classified.detail or type(e).__name__, 600), error_type=classified.category)
+            await log_error(None, f"web_search CLI failed: {grok_error}")
+            return GrokResponse()
+
+        if use_backend == "searxng":
+            if not (config.searxng_summarize and has_api_cfg):
+                effective_model = "searxng"
+            try:
+                sx_hits = await searxng_search(query, 8, include_domains=allowed_domains)
+                annotations = [
+                    {"type": "url_citation", "url": h["url"], **({"title": h["title"]} if h.get("title") else {})}
+                    for h in sx_hits if h.get("url")
+                ]
+                raw_md = format_searxng_markdown(query, sx_hits)
+                if config.searxng_summarize and has_api_cfg and sx_hits:
+                    ctx_block = "\n\n[SearXNG Search Results to Summarize and Cite]\n" + raw_md
+                    merged_inst = ((instructions + "\n") if instructions else "") + "Synthesize and answer strictly from the provided SearXNG search results with inline citations."
+                    summ_provider = GrokSearchProvider(api_url, config.next_grok_api_key() or keys[0], effective_model)
+                    summ_res = await summ_provider.search_with_sources(query + ctx_block, platform, instructions=merged_inst)
+                    if not summ_res.annotations:
+                        summ_res.annotations = annotations
+                    return summ_res
+                return GrokResponse(content=raw_md, annotations=annotations, done_seen=True)
+            except Exception as e:
+                classified = classify_exception("searxng", e)
+                grok_error.update(error=redact(classified.detail or type(e).__name__, 600), error_type=classified.category)
+            await log_error(None, f"web_search SearXNG failed: {grok_error}")
+            return GrokResponse()
+
+        tried: set[str] = set()
+        for attempt in range(len(keys)):
+            candidate_key = first_key if attempt == 0 else config.next_grok_api_key(exclude=tried)
+            if not candidate_key:
+                break
+            tried.add(candidate_key)
+            provider = GrokSearchProvider(api_url, candidate_key, effective_model)
+            try:
+                kwargs = {"instructions": instructions} if instructions else {}
+                kwargs.update(filter_kwargs)
+                response = await provider.search_with_sources(query, platform, **kwargs)
+                config.mark_key_success("grok", candidate_key)
+                grok_error.clear()
+                return response
+            except BreakerOpen as e:
+                grok_error.clear()
+                grok_error.update(error=redact(str(e), 600), error_type="circuit_open", retry_after_s=round(e.retry_after_s, 1))
+                break
+            except GrokUpstreamError as e:
+                is_key_err = (
+                    e.status in (401, 403, 429)
+                    or e.error_type in ("auth", "auth_error", "authentication_error", "permission_denied", "quota", "rate_limit")
+                )
+                if is_key_err:
+                    config.mark_key_failure("grok", candidate_key, redact(str(e), 120))
+                grok_error.clear()
+                grok_error.update(error=redact(str(e), 600), error_type=e.error_type, exhausted=e.exhausted)
+                if e.retry_after is not None:
+                    grok_error["retry_after_s"] = round(float(e.retry_after), 1)
+                if e.status is not None:
+                    grok_error["status"] = e.status
+                grok_error.update(e.result_fields)
+                if is_key_err and attempt + 1 < len(keys):
+                    continue
+                break
+            except Exception as e:
+                classified = classify_exception("grok", e)
+                grok_error.clear()
+                grok_error.update(error=redact(classified.detail or type(e).__name__, 600), error_type=classified.category)
+                if classified.category in ("auth", "quota", "rate_limit"):
+                    config.mark_key_failure("grok", candidate_key, classified.summary())
+                    if attempt + 1 < len(keys):
+                        continue
+                break
         await log_error(None, f"web_search upstream failed (model={effective_model}): {grok_error}")
         return GrokResponse()
 
@@ -566,7 +811,7 @@ async def web_search(
         grok_result = await _safe_grok()
 
     raw_content = grok_result.content or ""
-    cleaned_content = sanitize_answer_text(raw_content) if "<think" in raw_content.lower() else raw_content
+    cleaned_content = sanitize_answer_text(raw_content) if config.output_cleanup_enabled else raw_content
     answer, grok_sources = split_answer_and_sources(cleaned_content)
     native_sources = sources_from_annotations(grok_result.annotations)
     citation_report = None
@@ -700,7 +945,9 @@ async def web_search(
     meta={"version": "1.2.0", "author": "guda.studio"},
 )
 async def get_sources(
-    session_id: Annotated[str, "Session ID from previous web_search call."]
+    session_id: Annotated[str, "Session ID from previous web_search call."],
+    offset: Annotated[int, Field(description="Optional 0-based start offset for paginated source slices.", ge=0)] = 0,
+    limit: Annotated[int, Field(description="Optional max sources to return (0 returns all cached sources).", ge=0)] = 0,
 ) -> dict:
     entry = await _SOURCES_CACHE.get_entry(session_id)
     if entry is None:
@@ -712,17 +959,49 @@ async def get_sources(
         }
     sources, consulted = entry
     extra_count = sum(1 for item in sources if isinstance(item, dict) and item.get("provider") in _EXTRA_PROVIDERS)
-    result = {
-        "session_id": session_id,
-        "sources": sources,
-        "sources_count": len(sources),
-        "cited_sources_count": len(sources) - extra_count,
-        "extra_sources_count": extra_count,
-    }
+    if limit > 0 or offset > 0:
+        end = (offset + limit) if limit > 0 else len(sources)
+        sliced = sources[offset:end]
+        has_more = (offset + len(sliced)) < len(sources)
+        result: dict = {
+            "session_id": session_id,
+            "sources": sliced,
+            "sources_count": len(sources),
+            "returned_count": len(sliced),
+            "offset": offset,
+            "has_more": has_more,
+            "cited_sources_count": len(sources) - extra_count,
+            "extra_sources_count": extra_count,
+        }
+        if has_more:
+            result["next_offset"] = offset + len(sliced)
+    else:
+        result = {
+            "session_id": session_id,
+            "sources": sources,
+            "sources_count": len(sources),
+            "cited_sources_count": len(sources) - extra_count,
+            "extra_sources_count": extra_count,
+        }
     if consulted:
         result["consulted"] = consulted[:_CONSULTED_LISTED]
         result["consulted_sources_count"] = len(consulted)
     return result
+
+
+_TAVILY_MAX_QUERY_CHARS = 400
+
+
+def _clamp_tavily_query(query: str, limit: int = _TAVILY_MAX_QUERY_CHARS) -> str:
+    """Tavily /search rejects queries over 400 chars with HTTP 400."""
+    q = query or ""
+    if len(q) <= limit:
+        return q
+    trimmed = q[:limit].rstrip()
+    last_space = trimmed.rfind(" ")
+    if last_space >= limit // 2:
+        trimmed = trimmed[:last_space].rstrip()
+    return trimmed
 
 
 async def _call_tavily_search(query: str, max_results: int = 6, include_domains: list[str] | None = None) -> list[dict]:
@@ -739,7 +1018,7 @@ async def _call_tavily_search(query: str, max_results: int = 6, include_domains:
         raise ProviderError("tavily", "not_configured", "TAVILY_API_KEY is not set")
     endpoint = f"{config.tavily_api_url.rstrip('/')}/search"
     body = {
-        "query": query,
+        "query": _clamp_tavily_query(query),
         "max_results": max_results,
         "search_depth": "advanced",
         "include_raw_content": False,
@@ -750,13 +1029,19 @@ async def _call_tavily_search(query: str, max_results: int = 6, include_domains:
 
     async def _send(api_key: str):
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=90.0, verify=config.ssl_verify_enabled) as client:
+        async with acquire_client(httpx.AsyncClient, timeout=90.0, verify=config.ssl_verify_enabled) as client:
             response = await client.post(endpoint, headers=headers, json=body)
             response.raise_for_status()
             return response.json()
 
     try:
-        data = await retry_tavily_keys(keys, config.next_tavily_api_key, _send)
+        data = await retry_tavily_keys(
+            keys,
+            config.next_tavily_api_key,
+            _send,
+            pool=config.key_pool("tavily"),
+            cooldown_s=config.key_cooldown_s,
+        )
     except Exception as e:
         raise classify_exception("tavily", e) from e
     results = data.get("results") if isinstance(data, dict) else None
@@ -774,19 +1059,30 @@ async def _call_firecrawl_search(query: str, limit: int = 14, include_domains: l
     builds the same suffix server-side; in the query text it also works with a v1 endpoint.
     """
     import httpx
-    api_key = config.firecrawl_api_key
-    if not api_key:
+    keys = config.firecrawl_api_keys
+    if not keys:
         raise ProviderError("firecrawl", "not_configured", "FIRECRAWL_API_KEY is not set")
     endpoint = f"{config.firecrawl_api_url.rstrip('/')}/search"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     if include_domains:
         query = f"{query} " + " OR ".join(f"site:{domain}" for domain in include_domains)
     body = {"query": query, "limit": limit}
-    try:
-        async with httpx.AsyncClient(timeout=90.0, verify=config.ssl_verify_enabled) as client:
+
+    async def _send(api_key: str):
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        async with acquire_client(httpx.AsyncClient, timeout=90.0, verify=config.ssl_verify_enabled) as client:
             response = await client.post(endpoint, headers=headers, json=body)
             response.raise_for_status()
-            data = response.json()
+            return response.json()
+
+    try:
+        data = await retry_provider_keys(
+            "firecrawl",
+            keys,
+            config.next_firecrawl_api_key,
+            _send,
+            pool=config.key_pool("firecrawl"),
+            cooldown_s=config.key_cooldown_s,
+        )
     except Exception as e:
         raise classify_exception("firecrawl", e) from e
     if isinstance(data, dict) and data.get("success") is False:
@@ -878,10 +1174,14 @@ async def web_fetch(
     max_chars: Annotated[int, Field(description="Maximum characters to return in this call. 0 uses GROK_FETCH_MAX_CHARS (default 40000), or GROK_FETCH_MAX_CHARS_CJK (default 20000) when more than 30% of the page is CJK.", ge=0)] = 0,
     offset: Annotated[int, Field(description="Character offset to start from; use next_offset from the previous page together with its snapshot_id.", ge=0)] = 0,
     snapshot_id: Annotated[str, "snapshot_id from the header of an earlier page of the same url; required when offset > 0."] = "",
+    save_raw: Annotated[bool, "Persist full fetched content on disk and include raw_path + sha256 in the metadata header."] = False,
+    provider: Annotated[str, "Preferred extractor backend: auto | direct | firecrawl | tavily | exa | tinyfish | local (default auto)."] = "auto",
     ctx: Context = None,
 ) -> str:
     await log_info(ctx, f"Begin Fetch: {url}", config.debug_enabled)
-    return await fetch_page(url, max_chars=max_chars, offset=offset, ctx=ctx, snapshot_id=snapshot_id)
+    return await fetch_page(
+        url, max_chars=max_chars, offset=offset, ctx=ctx, snapshot_id=snapshot_id, save_raw=save_raw, provider=provider,
+    )
 
 
 def _map_failure(error: ProviderError, title: str) -> str:
@@ -1328,13 +1628,19 @@ async def _call_tavily_map(url: str, instructions: str = None, max_depth: int = 
             body[key] = cleaned
     async def _send(api_key: str):
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=float(timeout + 10), verify=config.ssl_verify_enabled) as client:
+        async with acquire_client(httpx.AsyncClient, timeout=float(timeout + 10), verify=config.ssl_verify_enabled) as client:
             response = await client.post(endpoint, headers=headers, json=body)
             response.raise_for_status()
             return response.json()
 
     try:
-        data = await retry_tavily_keys(keys, config.next_tavily_api_key, _send)
+        data = await retry_tavily_keys(
+            keys,
+            config.next_tavily_api_key,
+            _send,
+            pool=config.key_pool("tavily"),
+            cooldown_s=config.key_cooldown_s,
+        )
         base_url, results, response_time = data.get("base_url", ""), data.get("results", []), data.get("response_time", 0)
     except Exception as e:
         error = classify_exception("tavily", e)
@@ -1493,22 +1799,37 @@ async def get_config_info() -> str:
     listed_models: list[str] = []
     try:
         api_url = config.grok_api_url
-        api_key = config.grok_api_key
+        keys = config.grok_api_keys
+        api_key = config.next_grok_api_key() or config.grok_api_key
         models_url = f"{api_url.rstrip('/')}/models"
         start_time = time.time()
-        for attempt in range(_CONNECTION_TEST_ATTEMPTS):
-            try:
-                async with httpx.AsyncClient(timeout=10.0, verify=config.ssl_verify_enabled) as client:
-                    response = await client.get(
-                        models_url,
-                        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                    )
-                break
-            except _RETRYABLE_TRANSPORT_ERRORS as e:
-                if attempt + 1 >= _CONNECTION_TEST_ATTEMPTS:
-                    raise
-                test_result["retried_after"] = _transport_error_text(e)
-                await asyncio.sleep(0.5)
+        tried_keys: set[str] = set()
+        while True:
+            tried_keys.add(api_key)
+            headers = {
+                **config.extra_headers,
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            }
+            for attempt in range(_CONNECTION_TEST_ATTEMPTS):
+                try:
+                    async with acquire_client(httpx.AsyncClient, timeout=10.0, verify=config.ssl_verify_enabled) as client:
+                        response = await client.get(models_url, headers=headers)
+                    break
+                except _RETRYABLE_TRANSPORT_ERRORS as e:
+                    if attempt + 1 >= _CONNECTION_TEST_ATTEMPTS:
+                        raise
+                    test_result["retried_after"] = _transport_error_text(e)
+                    await asyncio.sleep(0.5)
+            if response.status_code in (401, 403, 429):
+                config.mark_key_failure("grok", api_key, f"HTTP {response.status_code}")
+                next_candidate = config.next_grok_api_key(exclude=tried_keys)
+                if next_candidate:
+                    api_key = next_candidate
+                    continue
+            elif response.status_code == 200:
+                config.mark_key_success("grok", api_key)
+            break
         test_result["response_time_ms"] = round((time.time() - start_time) * 1000, 2)
         if response.status_code == 200:
             test_result["status"] = "✅ 连接成功"
@@ -1579,6 +1900,7 @@ async def get_config_info() -> str:
                 + (f"，例如 {', '.join(suggestions)}" if suggestions else "")
             )
     config_info["connection_test"] = test_result
+    config_info["key_pools"] = config.key_pool_status()
     return json.dumps(config_info, ensure_ascii=False, indent=2)
 
 
@@ -1629,7 +1951,9 @@ async def switch_model(
         warnings: list[str] = []
         check = None
         try:
-            api_url, api_key = config.grok_api_url, config.grok_api_key
+            api_url = config.grok_api_url
+            _ = config.grok_api_key
+            api_key = config.next_grok_api_key() or config.grok_api_key
         except ValueError:
             warnings.append("GROK_API_URL / GROK_API_KEY 未配置，未能通过 /models 校验模型名")
         else:
@@ -2011,17 +2335,20 @@ def register_planning_tools(app: FastMCP) -> None:
         session_id: Annotated[str, "Empty for new session, or existing ID to revise"] = "",
         confidence: Annotated[float, "Confidence 0.0-1.0"] = 1.0,
         domain: Annotated[str, "Specific domain if identifiable"] = "",
-        premise_valid: Annotated[Optional[bool], "False if the question contains a flawed assumption"] = None,
+        premise_valid: Annotated[bool, "False if the question contains a flawed assumption"] = True,
         ambiguities: Annotated[str, "Comma-separated unresolved ambiguities"] = "",
         unverified_terms: Annotated[str, "Comma-separated external terms to verify"] = "",
         is_revision: Annotated[bool, "True to overwrite existing intent"] = False,
     ) -> str:
         import json
-        data = {"core_question": core_question, "query_type": query_type, "time_sensitivity": time_sensitivity}
+        data = {
+            "core_question": core_question,
+            "query_type": query_type,
+            "time_sensitivity": time_sensitivity,
+            "premise_valid": premise_valid,
+        }
         if domain:
             data["domain"] = domain
-        if premise_valid is not None:
-            data["premise_valid"] = premise_valid
         if ambiguities:
             data["ambiguities"] = _split_csv(ambiguities)
         if unverified_terms:
@@ -2171,8 +2498,179 @@ def register_planning_tools(app: FastMCP) -> None:
         ), ensure_ascii=False, indent=2)
 
 
-if config.planning_tools_enabled:
+def register_extended_tools(app: FastMCP, *, include_host_controls: bool | None = None, disabled_groups: frozenset[str] | None = None) -> None:
+    """Register X-only search, screenshot, deep research, and host-control tools respecting disabled groups."""
+    groups = config.disabled_tool_groups if disabled_groups is None else disabled_groups
+
+    if "x_search" not in groups:
+        @app.tool(
+            name=_tool_name("x_search"),
+            output_schema=None,
+            annotations=_READ_ONLY_WEB,
+            description=_tool_description("""
+            Searches X (Twitter) posts and discussions directly using xAI's x_search tool (omitting general web search).
+            Supports filtering by handle allow/block lists (up to 20) and ISO8601 date ranges. Read-only.
+            """),
+            meta={"version": "1.0.0", "author": "guda.studio"},
+        )
+        async def x_search(
+            query: Annotated[str, "Search topic, keywords, or question for X/Twitter posts."],
+            x_handles: Annotated[list[str] | None, "Optional list of X/Twitter handles to include (up to 20)."] = None,
+            exclude_x_handles: Annotated[list[str] | None, "Optional list of X/Twitter handles to exclude (up to 20)."] = None,
+            from_date: Annotated[str, "Optional inclusive start date/timestamp (ISO8601)."] = "",
+            to_date: Annotated[str, "Optional inclusive end date/timestamp (ISO8601)."] = "",
+            model: Annotated[str, "Optional model ID override."] = "",
+            instructions: Annotated[str, "Optional per-call searcher instructions."] = "",
+            verify: Annotated[bool, "Attach URL/identifier verification layer."] = True,
+        ) -> dict:
+            return await _execute_web_search(
+                query=query,
+                model=model,
+                instructions=instructions,
+                verify=verify,
+                x_handles=x_handles,
+                exclude_x_handles=exclude_x_handles,
+                from_date=from_date,
+                to_date=to_date,
+                x_only=True,
+            )
+
+    if "screenshot" not in groups:
+        @app.tool(
+            name=_tool_name("web_screenshot"),
+            output_schema=None,
+            annotations=_READ_ONLY_WEB,
+            description=_tool_description("""
+            Captures a rendered webpage screenshot via Firecrawl (reusing the FIRECRAWL_API_KEYS pool). Read-only.
+            Local/LAN addresses are refused before any external call. Returns screenshot URL or image payload metadata.
+            """),
+            meta={"version": "1.0.0", "author": "guda.studio"},
+        )
+        async def web_screenshot(
+            url: Annotated[str, "Complete public http(s) URL to capture."],
+            full_page: Annotated[bool, "Capture full scrollable page instead of viewport only."] = False,
+            wait_for_ms: Annotated[int, Field(description="Optional JS render delay in ms before capture (0-15000).", ge=0, le=15000)] = 1500,
+        ) -> dict:
+            target = (url or "").strip()
+            problem = url_problem(target)
+            if problem:
+                reason, message = problem
+                return {"error": message, "error_type": "invalid_url", "reason": reason, "url": target}
+            try:
+                return await firecrawl_screenshot(target, full_page=full_page, wait_for_ms=wait_for_ms)
+            except Exception as e:
+                err = classify_exception("firecrawl", e)
+                return {"error": err.summary(), "error_type": err.category, "url": target, **({"status": err.status} if err.status else {})}
+
+    if "deep_research" not in groups:
+        @app.tool(
+            name=_tool_name("deep_research_start"),
+            output_schema=None,
+            description=_tool_description("""
+            Starts an asynchronous multi-round Deep Research job persisted to SQLite.
+            Returns job_id immediately so progress, evidence ledger, and report can be polled via deep_research_status.
+            """),
+            meta={"version": "1.0.0", "author": "guda.studio"},
+        )
+        async def deep_research_start(
+            topic: Annotated[str, "Complex research question or investigation topic."],
+            max_rounds: Annotated[int, Field(description="Maximum iterative research rounds (1-6, default 3).", ge=1, le=6)] = 3,
+            budget_s: Annotated[float, Field(description="Soft search budget in seconds (0 uses GROK_RESEARCH_BUDGET_S).", ge=0)] = 0.0,
+            verify: Annotated[bool, "Verify cited URLs/identifiers during research rounds."] = True,
+        ) -> dict:
+            if _is_blank(topic):
+                return {"error": "topic 不能为空", "error_type": "bad_request"}
+            engine = _get_research_engine()
+
+            async def _search(query: str, instructions: str = "", verify: bool = True) -> dict:
+                res = await _execute_web_search(query=query, instructions=instructions, verify=verify)
+                if res.get("session_id"):
+                    cached = await _SOURCES_CACHE.get_entry(res["session_id"])
+                    res["sources_list"] = cached[0] if cached else []
+                return res
+
+            return await engine.start_job(
+                topic.strip(),
+                _search,
+                max_rounds=max_rounds,
+                budget_s=budget_s if budget_s > 0 else None,
+                verify=verify,
+            )
+
+        @app.tool(
+            name=_tool_name("deep_research_status"),
+            output_schema=None,
+            annotations=_READ_ONLY_LOCAL,
+            description=_tool_description("""
+            Checks status, completed rounds, evidence ledger, and Markdown report for a deep_research_start job. Read-only.
+            """),
+            meta={"version": "1.0.0", "author": "guda.studio"},
+        )
+        async def deep_research_status(
+            job_id: Annotated[str, "Job ID returned by deep_research_start."],
+        ) -> dict:
+            job = _get_research_engine().get_status((job_id or "").strip())
+            if job is None:
+                return {"error": f"job '{job_id}' not found", "error_type": "not_found"}
+            return job
+
+        @app.tool(
+            name=_tool_name("deep_research_cancel"),
+            output_schema=None,
+            description=_tool_description("""
+            Requests cancellation of a running or queued deep_research_start job.
+            """),
+            meta={"version": "1.0.0", "author": "guda.studio"},
+        )
+        async def deep_research_cancel(
+            job_id: Annotated[str, "Job ID to cancel."],
+        ) -> dict:
+            job = _get_research_engine().cancel_job((job_id or "").strip())
+            if job is None:
+                return {"error": f"job '{job_id}' not found", "error_type": "not_found"}
+            return job
+
+
+def apply_tool_groups(app: FastMCP, *, disabled_groups: frozenset[str] | None = None, enable_admin: bool | None = None) -> None:
+    """Remove disabled tool groups and remote-disallowed host controls from a FastMCP app."""
+    groups = config.disabled_tool_groups if disabled_groups is None else disabled_groups
+    admin_ok = config.enable_admin_tools if enable_admin is None else enable_admin
+    group_map = {
+        "planning": ("plan_intent", "plan_complexity", "plan_sub_query", "plan_search_term", "plan_tool_mapping", "plan_execution"),
+        "host_controls": ("switch_model", "toggle_builtin_tools"),
+        "screenshot": ("web_screenshot",),
+        "deep_research": ("deep_research_start", "deep_research_status", "deep_research_cancel"),
+        "mapping": ("web_map",),
+        "x_search": ("x_search",),
+        "sources": ("get_sources",),
+    }
+    to_remove: set[str] = set()
+    for group in groups:
+        to_remove.update(group_map.get(group, ()))
+    if not admin_ok:
+        to_remove.update(group_map["host_controls"])
+    for base_name in to_remove:
+        tool_name = _tool_name(base_name)
+        remove_fn = getattr(app, "remove_tool", None)
+        if callable(remove_fn):
+            try:
+                remove_fn(tool_name)
+                continue
+            except Exception:
+                pass
+        lp = getattr(app, "local_provider", None)
+        if lp is not None and callable(getattr(lp, "remove_tool", None)):
+            try:
+                lp.remove_tool(tool_name)
+            except Exception:
+                pass
+
+
+if config.planning_tools_enabled and "planning" not in config.disabled_tool_groups:
     register_planning_tools(mcp)
+
+register_extended_tools(mcp)
+apply_tool_groups(mcp)
 
 
 def main():
@@ -2219,11 +2717,29 @@ def main():
     global _SANITIZED_ENV
     _SANITIZED_ENV = sanitize_no_proxy_env()
 
+    # Windows 上的 asyncio subprocess / httpx 兼容性策略
+    if sys.platform == 'win32' and hasattr(asyncio, "WindowsSelectorEventLoopPolicy"):
+        try:
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+        except Exception:
+            pass
+
     # os._exit skips interpreter shutdown (stdio reader threads could otherwise keep the process
     # alive), so a crash is logged and reported with a non-zero status first.
     exit_code = 0
     try:
-        mcp.run(transport="stdio", show_banner=False)
+        transport = config.mcp_transport
+        if transport == "stdio":
+            mcp.run(transport="stdio", show_banner=False)
+        else:
+            run_http_server(
+                mcp,
+                transport,
+                config.mcp_host,
+                config.mcp_port,
+                auth_token=config.mcp_auth_token,
+                allow_unauthenticated=config.allow_unauthenticated_remote,
+            )
     except KeyboardInterrupt:
         pass
     except SystemExit as e:

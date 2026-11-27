@@ -4,11 +4,13 @@ import logging
 import re
 import tempfile
 from pathlib import Path
-from threading import Lock
 from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
 
+from .key_pool import KeyPool
+
 _log = logging.getLogger("grok_search")
+_SENSITIVE_HEADER_MARKERS = ("auth", "key", "token", "secret", "password", "cookie")
 
 _TRUE_VALUES = ("true", "1", "yes", "on")
 _FALSE_VALUES = ("false", "0", "no", "off")
@@ -128,9 +130,42 @@ class Config:
             cls._instance._private_dir = None
             cls._instance._log_dir = None  # (GROK_LOG_DIR value, resolved directory or None)
             cls._instance._notes = {}  # topic -> problem with the config file or log directory
-            cls._instance._tavily_key_index = 0
-            cls._instance._tavily_key_lock = Lock()
+            cls._instance._key_pools = {
+                "grok": KeyPool("grok"),
+                "tavily": KeyPool("tavily"),
+                "firecrawl": KeyPool("firecrawl"),
+                "exa": KeyPool("exa"),
+                "tinyfish": KeyPool("tinyfish"),
+            }
         return cls._instance
+
+    @property
+    def _tavily_key_index(self) -> int:
+        return self._key_pools["tavily"].index
+
+    @_tavily_key_index.setter
+    def _tavily_key_index(self, value: int) -> None:
+        self._key_pools["tavily"].index = value
+
+    def key_pool(self, provider: str) -> KeyPool:
+        return self._key_pools[provider]
+
+    def reset_key_pools(self) -> None:
+        for pool in self._key_pools.values():
+            pool.reset()
+
+    def key_pool_status(self) -> dict:
+        return {
+            provider: self._key_pools[provider].status(keys, self._mask_api_key)
+            for provider, keys in (
+                ("grok", self.grok_api_keys),
+                ("tavily", self.tavily_api_keys),
+                ("firecrawl", self.firecrawl_api_keys),
+                ("exa", self.exa_api_keys),
+                ("tinyfish", self.tinyfish_api_keys),
+            )
+            if keys
+        }
 
     # ------------------------------------------------------------ local files
     @staticmethod
@@ -297,6 +332,76 @@ class Config:
     def ssl_verify_enabled(self) -> bool:
         """Verify TLS certificates for outbound HTTP requests (GROK_SSL_VERIFY, default true)."""
         return _env_bool("GROK_SSL_VERIFY", True)
+
+    @property
+    def key_cooldown_s(self) -> float:
+        """Cooldown seconds after a pooled key fails with auth/quota/rate_limit (GROK_KEY_COOLDOWN_S, default 1800)."""
+        return max(0.0, _env_float("GROK_KEY_COOLDOWN_S", 1800.0))
+
+    @property
+    def web_search_tool_enabled(self) -> bool:
+        """Include built-in web_search/x_search tools in upstream payloads (GROK_WEB_SEARCH_TOOL, default true)."""
+        return _env_bool("GROK_WEB_SEARCH_TOOL", True)
+
+    @property
+    def extra_headers(self) -> dict[str, str]:
+        """Optional custom headers JSON object injected on Grok upstream requests (GROK_EXTRA_HEADERS)."""
+        raw = _env_value("GROK_EXTRA_HEADERS")
+        if raw is None:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return _env_fallback("GROK_EXTRA_HEADERS", raw, {})
+        if not isinstance(parsed, dict):
+            return _env_fallback("GROK_EXTRA_HEADERS", raw, {})
+        headers: dict[str, str] = {}
+        for k, v in parsed.items():
+            if not isinstance(k, str) or isinstance(v, (dict, list)) or v is None:
+                return _env_fallback("GROK_EXTRA_HEADERS", raw, {})
+            name = k.strip()
+            val = str(v).strip()
+            if not name or any(c in name + val for c in ("\r", "\n", "\x00")):
+                return _env_fallback("GROK_EXTRA_HEADERS", raw, {})
+            headers[name] = val
+        _ENV_WARNINGS.pop("GROK_EXTRA_HEADERS", None)
+        return headers
+
+    def _masked_extra_headers(self) -> dict[str, str] | str:
+        headers = self.extra_headers
+        if not headers:
+            return "未设置"
+        return {
+            k: ("***" if any(m in k.lower() for m in _SENSITIVE_HEADER_MARKERS) else v)
+            for k, v in headers.items()
+        }
+
+    @property
+    def retry_extra_status_codes(self) -> frozenset[int]:
+        """Additional HTTP status codes treated as retryable on Grok upstream (GROK_RETRY_EXTRA_STATUS_CODES)."""
+        raw = _env_value("GROK_RETRY_EXTRA_STATUS_CODES")
+        if raw is None:
+            return frozenset()
+        codes: list[int] = []
+        for token in re.split(r"[,\s]+", raw):
+            if not token:
+                continue
+            try:
+                code = int(token)
+            except ValueError:
+                return _env_fallback("GROK_RETRY_EXTRA_STATUS_CODES", raw, frozenset())
+            if not (100 <= code <= 599):
+                return _env_fallback("GROK_RETRY_EXTRA_STATUS_CODES", raw, frozenset())
+            codes.append(code)
+        _ENV_WARNINGS.pop("GROK_RETRY_EXTRA_STATUS_CODES", None)
+        return frozenset(codes)
+
+    @property
+    def output_cleanup_enabled(self) -> bool:
+        """Sanitize <think> tags and boilerplate refusal headers from answers (GROK_OUTPUT_CLEANUP, default true)."""
+        if _env_value("GROK_OUTPUT_CLEANUP") is not None:
+            return _env_bool("GROK_OUTPUT_CLEANUP", True)
+        return _env_bool("GROK_FILTER_THINK_TAGS", True)
 
     # -------------------------------------------------------- throttling / breaker
     @property
@@ -492,6 +597,139 @@ class Config:
         """Idle lifetime of a web_fetch page snapshot used for paging."""
         return max(30.0, _env_float("GROK_FETCH_SNAPSHOT_TTL_S", 900.0))
 
+    @property
+    def fetch_hedge_delay_s(self) -> float:
+        """Delay in seconds before launching a hedged secondary extractor (GROK_FETCH_HEDGE_DELAY; 0 disables)."""
+        return max(0.0, _env_float("GROK_FETCH_HEDGE_DELAY", 4.0))
+
+    @property
+    def fetch_save_raw(self) -> bool:
+        """Persist full fetched markdown/text onto disk by default when true (GROK_FETCH_SAVE_RAW, default false)."""
+        return _env_bool("GROK_FETCH_SAVE_RAW", False)
+
+    @property
+    def fetch_raw_dir(self) -> Optional[Path]:
+        """Directory used by web_fetch when saving raw fetched payloads (GROK_FETCH_RAW_DIR)."""
+        custom = _env_value("GROK_FETCH_RAW_DIR")
+        if custom:
+            return Path(custom).expanduser()
+        base = self._home_config_dir()
+        if base is not None:
+            return base / "raw"
+        fb = self._fallback_dir()
+        return (fb / "raw") if fb else None
+
+    @property
+    def fetch_local_fallback(self) -> bool:
+        """Allow local trafilatura/HTML extraction automatically when no cloud extractor is configured."""
+        return _env_bool("GROK_FETCH_LOCAL_FALLBACK", False)
+
+    @property
+    def grok_backend(self) -> str:
+        """Search backend selection: auto | api | cli | searxng (GROK_BACKEND, default auto)."""
+        value = _env_value("GROK_BACKEND")
+        if value is None:
+            return "auto"
+        lowered = value.lower()
+        if lowered in ("auto", "api", "cli", "searxng"):
+            _ENV_WARNINGS.pop("GROK_BACKEND", None)
+            return lowered
+        return _env_fallback("GROK_BACKEND", value, "auto")
+
+    @property
+    def grok_cli_enabled(self) -> bool:
+        """Allow GROK_BACKEND=auto to fall back to local `grok` CLI when API/SearXNG are unconfigured."""
+        return _env_bool("GROK_CLI_ENABLED", False)
+
+    @property
+    def grok_cli_path(self) -> str:
+        return _env_value("GROK_CLI_PATH") or "grok"
+
+    @property
+    def grok_cli_timeout_s(self) -> float:
+        return max(5.0, _env_float("GROK_CLI_TIMEOUT_S", 120.0))
+
+    @property
+    def search_source_providers(self) -> tuple[str, ...]:
+        """Ordered extra-source engines (GROK_SEARCH_SOURCE_PROVIDERS, default tavily,firecrawl)."""
+        allowed = ("tavily", "firecrawl", "exa", "tinyfish", "searxng")
+        default = ("tavily", "firecrawl")
+        raw = _env_value("GROK_SEARCH_SOURCE_PROVIDERS")
+        if raw is None:
+            return default
+        picked: list[str] = []
+        for token in re.split(r"[,\s]+", raw.lower()):
+            if not token:
+                continue
+            if token not in allowed:
+                return _env_fallback("GROK_SEARCH_SOURCE_PROVIDERS", raw, default)
+            if token not in picked:
+                picked.append(token)
+        _ENV_WARNINGS.pop("GROK_SEARCH_SOURCE_PROVIDERS", None)
+        return tuple(picked) if picked else default
+
+    @property
+    def mcp_transport(self) -> str:
+        """MCP server transport: stdio | http | streamable-http | sse (MCP_TRANSPORT, default stdio)."""
+        value = _env_value("MCP_TRANSPORT")
+        if value is None:
+            return "stdio"
+        lowered = value.lower()
+        if lowered in ("stdio", "http", "streamable-http", "sse"):
+            _ENV_WARNINGS.pop("MCP_TRANSPORT", None)
+            return lowered
+        return _env_fallback("MCP_TRANSPORT", value, "stdio")
+
+    @property
+    def mcp_host(self) -> str:
+        return _env_value("MCP_HOST") or "127.0.0.1"
+
+    @property
+    def mcp_port(self) -> int:
+        return min(65535, max(1, _env_int("MCP_PORT", 8000)))
+
+    @property
+    def mcp_auth_token(self) -> str:
+        return (os.getenv("MCP_AUTH_TOKEN") or "").strip()
+
+    @property
+    def allow_unauthenticated_remote(self) -> bool:
+        return _env_bool("GROK_ALLOW_UNAUTHENTICATED_REMOTE", False)
+
+    @property
+    def enable_admin_tools(self) -> bool:
+        """Expose switch_model / toggle_builtin_tools (default true on stdio, false on remote HTTP/SSE)."""
+        if _env_value("GROK_ENABLE_ADMIN_TOOLS") is not None:
+            return _env_bool("GROK_ENABLE_ADMIN_TOOLS", True)
+        return self.mcp_transport == "stdio"
+
+    @property
+    def disabled_tool_groups(self) -> frozenset[str]:
+        """Tool groups excluded from registration (GROK_MCP_DISABLED_TOOL_GROUPS)."""
+        raw = _env_value("GROK_MCP_DISABLED_TOOL_GROUPS")
+        if not raw:
+            return frozenset()
+        return frozenset(tok.strip().lower() for tok in re.split(r"[,\s]+", raw) if tok.strip())
+
+    @property
+    def research_db_path(self) -> Path:
+        custom = _env_value("GROK_RESEARCH_DB")
+        if custom:
+            return Path(custom).expanduser()
+        home_dir = self._home_config_dir()
+        if home_dir is not None:
+            return home_dir / "research.db"
+        fb = self._fallback_dir()
+        return (fb / "research.db") if fb else Path(tempfile.gettempdir()) / "grok-search-research.db"
+
+    @property
+    def research_budget_s(self) -> float:
+        return max(10.0, _env_float("GROK_RESEARCH_BUDGET_S", 240.0))
+
+    @property
+    def research_hard_timeout_s(self) -> float:
+        return max(self.research_budget_s, _env_float("GROK_RESEARCH_HARD_TIMEOUT_S", 600.0))
+
     # ------------------------------------------------------------------- map
     @property
     def map_regex_timeout_s(self) -> float:
@@ -513,14 +751,24 @@ class Config:
         return url
 
     @property
+    def grok_api_keys(self) -> list[str]:
+        """Configured Grok API keys from GROK_API_KEYS (or fallback GROK_API_KEY), preserving order."""
+        return self._multi_env_keys("GROK_API_KEYS", "GROK_API_KEY")
+
+    @property
     def grok_api_key(self) -> str:
-        key = (os.getenv("GROK_API_KEY") or "").strip()
-        if not key:
+        keys = self.grok_api_keys
+        if not keys:
             raise ValueError(
                 f"Grok API Key 未配置！\n"
                 f"请使用以下命令配置 MCP 服务器：\n{self._SETUP_COMMAND}"
             )
-        return key
+        return keys[0]
+
+    def next_grok_api_key(self, *, exclude: set[str] | frozenset[str] = frozenset()) -> str | None:
+        return self._key_pools["grok"].next_key(
+            self.grok_api_keys, cooldown_s=self.key_cooldown_s, exclude=exclude,
+        )
 
     @property
     def tavily_enabled(self) -> bool:
@@ -539,25 +787,18 @@ class Config:
     @property
     def tavily_api_keys(self) -> list[str]:
         """Configured Tavily API keys from TAVILY_API_KEYS (or fallback TAVILY_API_KEY), preserving order."""
-        keys = self._split_api_keys(os.getenv("TAVILY_API_KEYS"))
-        if keys:
-            return keys
-        return self._split_api_keys(os.getenv("TAVILY_API_KEY"))
+        return self._multi_env_keys("TAVILY_API_KEYS", "TAVILY_API_KEY", split_single=True)
 
     @property
     def tavily_api_key(self) -> str | None:
         keys = self.tavily_api_keys
         return keys[0] if keys else None
 
-    def next_tavily_api_key(self) -> str | None:
-        """Thread-safe round-robin selection across configured Tavily API keys."""
-        keys = self.tavily_api_keys
-        if not keys:
-            return None
-        with self._tavily_key_lock:
-            key = keys[self._tavily_key_index % len(keys)]
-            self._tavily_key_index = (self._tavily_key_index + 1) % len(keys)
-            return key
+    def next_tavily_api_key(self, *, exclude: set[str] | frozenset[str] = frozenset()) -> str | None:
+        """Thread-safe round-robin selection across healthy configured Tavily API keys."""
+        return self._key_pools["tavily"].next_key(
+            self.tavily_api_keys, cooldown_s=self.key_cooldown_s, exclude=exclude,
+        )
 
     @property
     def tavily_active(self) -> bool:
@@ -569,12 +810,105 @@ class Config:
         return os.getenv("FIRECRAWL_API_URL", "https://api.firecrawl.dev/v2")
 
     @property
+    def firecrawl_api_keys(self) -> list[str]:
+        """Configured Firecrawl API keys from FIRECRAWL_API_KEYS (or fallback FIRECRAWL_API_KEY)."""
+        return self._multi_env_keys("FIRECRAWL_API_KEYS", "FIRECRAWL_API_KEY")
+
+    def _multi_env_keys(self, plural_env: str, single_env: str, *, split_single: bool = False) -> list[str]:
+        keys = self._split_api_keys(os.getenv(plural_env))
+        if keys:
+            return keys
+        raw = os.getenv(single_env)
+        if split_single:
+            return self._split_api_keys(raw)
+        single = (raw or "").strip()
+        return [single] if single else []
+
+    @property
     def firecrawl_api_key(self) -> str | None:
-        return os.getenv("FIRECRAWL_API_KEY")
+        keys = self.firecrawl_api_keys
+        return keys[0] if keys else None
+
+    def next_firecrawl_api_key(self, *, exclude: set[str] | frozenset[str] = frozenset()) -> str | None:
+        return self._key_pools["firecrawl"].next_key(
+            self.firecrawl_api_keys, cooldown_s=self.key_cooldown_s, exclude=exclude,
+        )
+
+    def mark_key_failure(self, provider: str, key: str, reason: str = "") -> None:
+        self._key_pools[provider].mark_failure(key, cooldown_s=self.key_cooldown_s, reason=reason)
+
+    def mark_key_success(self, provider: str, key: str) -> None:
+        self._key_pools[provider].mark_success(key)
 
     @property
     def firecrawl_active(self) -> bool:
-        return bool(self.firecrawl_api_key)
+        return bool(self.firecrawl_api_keys)
+
+    @property
+    def exa_enabled(self) -> bool:
+        return _env_bool("EXA_ENABLED", True)
+
+    @property
+    def exa_api_url(self) -> str:
+        return os.getenv("EXA_API_URL", "https://api.exa.ai")
+
+    @property
+    def exa_api_keys(self) -> list[str]:
+        return self._multi_env_keys("EXA_API_KEYS", "EXA_API_KEY")
+
+    @property
+    def exa_api_key(self) -> str | None:
+        keys = self.exa_api_keys
+        return keys[0] if keys else None
+
+    def next_exa_api_key(self, *, exclude: set[str] | frozenset[str] = frozenset()) -> str | None:
+        return self._key_pools["exa"].next_key(self.exa_api_keys, cooldown_s=self.key_cooldown_s, exclude=exclude)
+
+    @property
+    def exa_active(self) -> bool:
+        return self.exa_enabled and bool(self.exa_api_keys)
+
+    @property
+    def tinyfish_enabled(self) -> bool:
+        return _env_bool("TINYFISH_ENABLED", True)
+
+    @property
+    def tinyfish_api_url(self) -> str:
+        return os.getenv("TINYFISH_API_URL", "https://api.tinyfish.ai")
+
+    @property
+    def tinyfish_api_keys(self) -> list[str]:
+        return self._multi_env_keys("TINYFISH_API_KEYS", "TINYFISH_API_KEY")
+
+    @property
+    def tinyfish_api_key(self) -> str | None:
+        keys = self.tinyfish_api_keys
+        return keys[0] if keys else None
+
+    def next_tinyfish_api_key(self, *, exclude: set[str] | frozenset[str] = frozenset()) -> str | None:
+        return self._key_pools["tinyfish"].next_key(
+            self.tinyfish_api_keys, cooldown_s=self.key_cooldown_s, exclude=exclude,
+        )
+
+    @property
+    def tinyfish_active(self) -> bool:
+        return self.tinyfish_enabled and bool(self.tinyfish_api_keys)
+
+    @property
+    def searxng_base_url(self) -> str:
+        return (os.getenv("SEARXNG_BASE_URL") or "").strip().rstrip("/")
+
+    @property
+    def searxng_engines(self) -> str:
+        return _env_value("SEARXNG_ENGINES") or ""
+
+    @property
+    def searxng_summarize(self) -> bool:
+        return _env_bool("SEARXNG_SUMMARIZE", True)
+
+    @property
+    def searxng_active(self) -> bool:
+        return bool(self.searxng_base_url)
 
     def provider_status(self) -> dict:
         """Effective state of the optional engines, as used by web_fetch, web_map and extra_sources."""
@@ -585,7 +919,19 @@ class Config:
         else:
             tavily = "active"
         firecrawl = "active" if self.firecrawl_active else "not configured (FIRECRAWL_API_KEY)"
-        return {"tavily": tavily, "firecrawl": firecrawl}
+        status = {"tavily": tavily, "firecrawl": firecrawl}
+        selected = set(self.search_source_providers)
+        if "exa" in selected or self.exa_api_keys or not self.exa_enabled:
+            status["exa"] = "disabled (EXA_ENABLED=false)" if not self.exa_enabled else (
+                "active" if self.exa_api_keys else "not configured (EXA_API_KEY)"
+            )
+        if "tinyfish" in selected or self.tinyfish_api_keys or not self.tinyfish_enabled:
+            status["tinyfish"] = "disabled (TINYFISH_ENABLED=false)" if not self.tinyfish_enabled else (
+                "active" if self.tinyfish_api_keys else "not configured (TINYFISH_API_KEY)"
+            )
+        if "searxng" in selected or self.searxng_active:
+            status["searxng"] = "active" if self.searxng_active else "not configured (SEARXNG_BASE_URL)"
+        return status
 
     @property
     def log_level(self) -> str:
@@ -747,8 +1093,8 @@ class Config:
         """获取配置信息（API Key 和 URL 中的凭据已脱敏）"""
         try:
             api_url = mask_url(self.grok_api_url)
-            api_key_raw = self.grok_api_key
-            api_key_masked = self._mask_api_key(api_key_raw)
+            _ = self.grok_api_key
+            api_key_masked = self._mask_api_keys(self.grok_api_keys)
             config_status = "✅ 配置完整"
         except ValueError as e:
             api_url = "未配置"
@@ -781,6 +1127,11 @@ class Config:
             "GROK_API_MODE": self.api_mode,
             "GROK_REASONING_EFFORT": self.reasoning_effort or "未设置（上游默认）",
             "GROK_SSL_VERIFY": self.ssl_verify_enabled,
+            "GROK_KEY_COOLDOWN_S": self.key_cooldown_s,
+            "GROK_WEB_SEARCH_TOOL": self.web_search_tool_enabled,
+            "GROK_EXTRA_HEADERS": self._masked_extra_headers(),
+            "GROK_RETRY_EXTRA_STATUS_CODES": sorted(self.retry_extra_status_codes) or "未设置",
+            "GROK_OUTPUT_CLEANUP": self.output_cleanup_enabled,
             "GROK_READ_TIMEOUT_S": self.read_timeout_s,
             "GROK_SEARCH_TIMEOUT_S": self.search_timeout_s,
             "GROK_BREAKER": {
@@ -808,14 +1159,28 @@ class Config:
             "GROK_FETCH_STRIP_IMAGES": self.fetch_strip_images,
             "GROK_FETCH_DIRECT": self.fetch_direct_enabled,
             "GROK_FETCH_SPECIALISTS": self.fetch_specialists_mode,
+            "GROK_FETCH_HEDGE_DELAY": self.fetch_hedge_delay_s,
+            "GROK_FETCH_SAVE_RAW": self.fetch_save_raw,
+            "GROK_FETCH_LOCAL_FALLBACK": self.fetch_local_fallback,
+            "GROK_BACKEND": self.grok_backend,
+            "GROK_SEARCH_SOURCE_PROVIDERS": list(self.search_source_providers),
+            "MCP_TRANSPORT": self.mcp_transport,
+            "GROK_ENABLE_ADMIN_TOOLS": self.enable_admin_tools,
+            "GROK_MCP_DISABLED_TOOL_GROUPS": sorted(self.disabled_tool_groups) or "未设置",
             "GROK_MAP_REGEX_TIMEOUT_S": self.map_regex_timeout_s,
             "TAVILY_API_URL": mask_url(self.tavily_api_url),
             "TAVILY_ENABLED": self.tavily_enabled,
             "TAVILY_EXTRACT_TIMEOUT_S": self.tavily_extract_timeout_s,
             "TAVILY_API_KEY": self._mask_api_keys(self.tavily_api_keys),
             "FIRECRAWL_API_URL": mask_url(self.firecrawl_api_url),
-            "FIRECRAWL_API_KEY": self._mask_api_key(self.firecrawl_api_key) if self.firecrawl_api_key else "未配置",
+            "FIRECRAWL_API_KEY": self._mask_api_keys(self.firecrawl_api_keys),
+            "EXA_API_URL": mask_url(self.exa_api_url),
+            "EXA_API_KEY": self._mask_api_keys(self.exa_api_keys),
+            "TINYFISH_API_URL": mask_url(self.tinyfish_api_url),
+            "TINYFISH_API_KEY": self._mask_api_keys(self.tinyfish_api_keys),
+            "SEARXNG_BASE_URL": mask_url(self.searxng_base_url) or "未配置",
             "providers": self.provider_status(),
+            "key_pools": self.key_pool_status(),
             "config_status": config_status,
         })
         warnings = self.config_warnings()
